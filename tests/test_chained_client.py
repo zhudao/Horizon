@@ -2,14 +2,16 @@
 
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from anthropic import APIConnectionError as AnthropicConnectionError
 from openai import APIConnectionError as OpenAIConnectionError
 
-from src.ai.client import ChainedAIClient, _create_chained_client
-from src.models import AIConfig, AIProvider, AI_PROVIDER_DEFAULTS
+from src.ai.client import ChainedAIClient, _create_chained_client, _OpenAIChatClient, create_ai_client
+from src.models import AIConfig, AIProvider, AI_PROVIDER_DEFAULTS, Config
 
 
 class _DummyClient:
@@ -50,6 +52,48 @@ def _make_config(provider: AIProvider, model: str = "m", api_key_env: str = "K")
     )
 
 
+def test_explicit_models_preserve_order_and_isolate_settings(monkeypatch):
+    models = [
+        dict(provider="deepseek", model="deepseek-v4-flash", api_key_env="FIRST"),
+        dict(provider="openai", model="gpt-5-mini", api_key_env="SECOND"),
+        dict(
+            provider="openai", model="qwen3.5", api_key_env="THIRD",
+            base_url="https://example.com/v1", extra_body={"top_k": 10},
+        ),
+    ]
+    config = Config.model_validate({
+        "ai": {"models": models, "temperature": 0.1, "languages": ["zh"]},
+        "sources": {},
+    })
+    restored = Config.model_validate_json(config.model_dump_json())
+    attempts = []
+
+    def factory(cfg):
+        attempts.append(cfg)
+        return _DummyClient(result="ok" if cfg.api_key_env == "THIRD" else "")
+
+    monkeypatch.setattr("src.ai.client._create_single_client", factory)
+    client = create_ai_client(restored.ai)
+    assert not attempts
+    assert asyncio.run(client.complete("sys", "usr")) == "ok"
+    for cfg, expected in zip(attempts, models, strict=True):
+        assert cfg.model_dump(mode="json", include=set(expected)) == expected
+        assert cfg.temperature == 0.1 and cfg.languages == ["zh"]
+    assert attempts[1].base_url is None and attempts[1].extra_body is None
+
+
+def test_explicit_models_reject_empty_and_ambiguous_configs():
+    entry = dict(provider="openai", model="custom", api_key_env="KEY")
+    for ai in (
+        {"models": []},
+        {"models": [dict(entry, model=" ")]},
+        {"models": [entry], **entry},
+        {"models": [entry], "provider_chain": "openai,ollama"},
+    ):
+        with pytest.raises(ValueError):
+            Config.model_validate({"ai": ai, "sources": {}})
+
+
 def test_success_on_first_provider():
     """When first provider succeeds, no fallback occurs."""
     cfg1 = _make_config(AIProvider.OPENAI)
@@ -78,6 +122,21 @@ def test_fallback_on_empty_response():
     assert result == "fallback ok"
     assert len(client1.calls) == 1
     assert len(client2.calls) == 1
+
+
+def test_fallback_on_empty_chat_choices():
+    primary = _make_config(AIProvider.OPENAI)
+    backup = _make_config(AIProvider.OLLAMA)
+    sdk = AsyncMock()
+    sdk.chat.completions.create.return_value = SimpleNamespace(choices=[])
+    fallback = _DummyClient(result="fallback ok")
+    chained = ChainedAIClient(
+        [primary, backup], clients=[_OpenAIChatClient(primary, sdk), fallback]
+    )
+
+    assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+    sdk.chat.completions.create.assert_awaited_once()
+    assert fallback.calls == [("sys", "usr", None, None)]
 
 
 def test_fallback_on_rate_limit():
