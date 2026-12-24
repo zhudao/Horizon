@@ -8,7 +8,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from anthropic import APIConnectionError as AnthropicConnectionError
+from anthropic import APIStatusError as AnthropicStatusError
+from google.genai.errors import ServerError as GeminiServerError
 from openai import APIConnectionError as OpenAIConnectionError
+from openai import APIStatusError as OpenAIStatusError
 
 from src.ai.client import ChainedAIClient, _create_chained_client, _OpenAIChatClient, create_ai_client
 from src.models import AIConfig, AIProvider, AI_PROVIDER_DEFAULTS, Config
@@ -173,6 +176,57 @@ def test_fallback_on_transport_errors(provider_error):
     assert result == "fallback ok"
     assert len(client1.calls) == 1
     assert len(client2.calls) == 1
+
+
+def _status_error(error_type, status, message):
+    request = httpx.Request("POST", "https://example.com/v1")
+    return error_type(message, response=httpx.Response(status, request=request), body=None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # DeepSeek's answer when the account has no balance left.
+        _status_error(OpenAIStatusError, 402, "Insufficient Balance"),
+        _status_error(OpenAIStatusError, 500, "Internal Server Error"),
+        _status_error(OpenAIStatusError, 504, "Gateway Timeout"),
+        _status_error(AnthropicStatusError, 529, "Overloaded"),
+        GeminiServerError(500, {"error": {"code": 500, "status": "INTERNAL"}}),
+    ],
+    ids=["openai-402", "openai-500", "openai-504", "anthropic-529", "gemini-500"],
+)
+def test_fallback_on_billing_and_server_errors(error):
+    configs = [_make_config(AIProvider.DEEPSEEK), _make_config(AIProvider.OPENAI)]
+    primary = _DummyClient(exc=error)
+    backup = _DummyClient(result="fallback ok")
+
+    chained = ChainedAIClient(configs, clients=[primary, backup])
+
+    assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+    assert backup.calls == [("sys", "usr", None, None)]
+
+
+@pytest.mark.parametrize(
+    "status, message",
+    [
+        (400, "Bad request"),
+        # The status decides, although "exceeded" in the text means quota elsewhere.
+        (400, "context_length_exceeded: maximum context length is 65536 tokens"),
+        (404, "Model not found"),
+        (422, "Invalid parameters"),
+        (600, "Not an HTTP status"),
+    ],
+)
+def test_no_fallback_on_request_errors(status, message):
+    configs = [_make_config(AIProvider.DEEPSEEK), _make_config(AIProvider.OPENAI)]
+    primary = _DummyClient(exc=_status_error(OpenAIStatusError, status, message))
+    backup = _DummyClient(result="fallback ok")
+
+    chained = ChainedAIClient(configs, clients=[primary, backup])
+
+    with pytest.raises(OpenAIStatusError):
+        asyncio.run(chained.complete("sys", "usr"))
+    assert backup.calls == []
 
 
 def test_fallback_on_quota_exceeded():
@@ -357,7 +411,6 @@ def test_create_chained_client_rejects_unknown_provider():
 
 def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeypatch):
     from pathlib import Path
-    from src.ai.analyzer import ContentAnalyzer
     from src.ai.enricher import ContentEnricher
     from src.models import Config, ContentItem, SourceType
     from src.orchestrator import HorizonOrchestrator
@@ -375,7 +428,7 @@ def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeyp
     profiles = ProfileRegistry.load(Path(__file__).resolve().parents[1] / "profiles", "tech-news")
     orchestrator = HorizonOrchestrator(config, StorageManager(str(tmp_path)), profiles=profiles)
     items = [ContentItem(
-        id=f"rss:test:{i}", source_type=SourceType.RSS, title=f"Story {i}",
+        id=f"rss:test:{i}", source_type=SourceType.RSS, title=f"Story {i}", profile="tech-news",
         url=f"https://example.com/{i}", published_at=datetime.now(timezone.utc),
     ) for i in range(5)]
     active = {"analysis": 0, "enrichment": 0}
@@ -395,14 +448,15 @@ def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeyp
         await sleep(0)
         active[stage] -= 1
 
-    async def analyze(self, item):
-        await process("analysis", self.client)
+    async def analyze(self, **kwargs):
+        await process("analysis", self)
+        return '{"score": 8, "reason": "test", "summary": "test"}'
 
     async def enrich(self, item):
         await process("enrichment", self.client)
 
     monkeypatch.setattr(asyncio, "sleep", record_sleep)
-    monkeypatch.setattr(ContentAnalyzer, "_analyze_item", analyze)
+    monkeypatch.setattr(ChainedAIClient, "complete", analyze)
     monkeypatch.setattr(ContentEnricher, "_enrich_item", enrich)
     asyncio.run(orchestrator.analyze_items(items))
     enriched = asyncio.run(orchestrator.enrich_items(items))
