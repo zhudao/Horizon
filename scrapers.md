@@ -11,8 +11,13 @@ Horizon fetches content from multiple source types. Scrapers inherit from `BaseS
 Its status distinguishes `success`, `empty`, `partial_failure`, and `failure`.
 A successful request with no new items still counts as successful. Missing
 credentials/dependencies and exhausted request failures must be reported rather
-than returned as an empty success. The orchestrator aggregates these results for
-both CLI and MCP, retaining items from healthy sources.
+than returned as an empty success.
+
+Both the CLI and MCP call `SourceCollector.fetch(since)` in `src/scrapers/collector.py`.
+It returns a `FetchReport` with per-source `outcomes` and the combined `items`
+in `SOURCE_REGISTRY` order. If a source fails, the report keeps items from
+the other sources. `HorizonOrchestrator.fetch_all_sources(since)` still returns
+just the list of items.
 
 For independent feeds, users, or queries, use
 `await result.collect(label, fetch_items())`; the inner coroutine returns a list
@@ -228,7 +233,12 @@ Behavior:
 
 **File**: `src/scrapers/twitter.py`
 
-Uses the [Apify](https://apify.com) platform to bypass Twitter's anti-scraping measures. The actor `altimis~scweet` is called via the Apify REST API.
+Both modes fetch user timelines. Only Apify supports keyword searches and fetching reply text.
+
+- **Apify** (default): set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
+- **Playwright**: requires a logged-in X account, but no Apify account or fees. See the [Twitter / X Cookie Guide](twitter-cookies.md).
+
+In Apify mode, Horizon calls the `altimis~scweet` actor via the Apify REST API.
 
 Flow:
 1. POST to `/v2/acts/{actor_id}/runs` to trigger a run
@@ -266,7 +276,8 @@ When users are configured, a single profile run fetches their timelines together
 - `reply_min_likes` — minimum likes required for a reply to be included
 - `actor_id` — Apify actor ID (default: `altimis~scweet`)
 - `apify_token_env` — environment variable name containing the Apify API token
-
-**Authentication**: Set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
+- `mode` — `"apify"` (default) or `"playwright"`
+- `cookie_dir` — directory holding exported cookie JSON files (Playwright mode; default: `data`)
+- `cookie_file_pattern` — glob matched inside `cookie_dir` for cookie files (default: `x_cookies_*.json`)
 
 **Extracted data**: tweet text in `content`, URL, author, publish time, likes, retweets, replies, views, category, and (optionally) typed reply comments in `comments`.
