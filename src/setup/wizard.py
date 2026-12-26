@@ -13,9 +13,8 @@ from rich.prompt import Prompt, Confirm
 from rich.table import Table
 from rich.panel import Panel
 
-from .._cli import add_data_dir_arguments, add_log_level_argument
-from ..logging_config import configure_logging
-
+from ..cli.arguments import add_data_dir_arguments, add_log_level_argument
+from ..cli.logging import configure_logging
 from ..models import (
     AIConfig,
     AIProvider,
@@ -300,13 +299,6 @@ def build_config(
         elif src_type == "hackernews":
             hn_enabled = True
 
-    # Keep HackerNews as the fallback when no recommendation was selected.
-    hn_config = HackerNewsConfig(
-        enabled=hn_enabled or not selected_sources,
-        fetch_top_stories=30,
-        min_score=100,
-    )
-
     reddit_config = RedditConfig(
         enabled=bool(reddit_subreddits or reddit_users),
         subreddits=reddit_subreddits,
@@ -321,7 +313,7 @@ def build_config(
 
     sources = SourcesConfig(
         github=github_sources,
-        hackernews=hn_config,
+        hackernews=HackerNewsConfig(enabled=hn_enabled),
         rss=rss_sources,
         reddit=reddit_config,
         telegram=telegram_config,
@@ -354,8 +346,7 @@ def merge_configs(new_config: Config, existing_config: Config) -> Config:
     Rules:
     - ai: use the newly selected provider settings
     - collection / digest: preserve existing values because the wizard does not prompt for them
-    - sources: deduplicate by unique key, append new ones
-    - existing enabled=false sources are preserved
+    - sources: preserve all existing routes and append only new targets
 
     Args:
         new_config: Newly generated config.
@@ -367,41 +358,38 @@ def merge_configs(new_config: Config, existing_config: Config) -> Config:
     merged = existing_config.model_copy(deep=True)
     merged.ai = new_config.ai.model_copy(deep=True)
 
-    merged.sources.github = _merge_source_list(
-        new_config.sources.github, existing_config.sources.github, _gh_key
+    target, incoming = merged.sources, new_config.sources
+    _append_new(target.github, incoming.github, _gh_key)
+    _append_new(target.rss, incoming.rss, lambda feed: str(feed.url))
+    reddit_subreddits_added = _append_new(
+        target.reddit.subreddits, incoming.reddit.subreddits, lambda sub: sub.subreddit
     )
-    merged.sources.rss = _merge_source_list(
-        new_config.sources.rss, existing_config.sources.rss, lambda source: str(source.url)
+    reddit_users_added = _append_new(
+        target.reddit.users, incoming.reddit.users, lambda user: user.username
     )
-    merged.sources.reddit.subreddits = _merge_source_list(
-        new_config.sources.reddit.subreddits,
-        existing_config.sources.reddit.subreddits,
-        lambda source: source.subreddit,
+    telegram_added = _append_new(
+        target.telegram.channels, incoming.telegram.channels, lambda channel: channel.channel
     )
-    merged.sources.reddit.users = _merge_source_list(
-        new_config.sources.reddit.users,
-        existing_config.sources.reddit.users,
-        lambda source: source.username,
-    )
-    merged.sources.telegram.channels = _merge_source_list(
-        new_config.sources.telegram.channels,
-        existing_config.sources.telegram.channels,
-        lambda source: source.channel,
-    )
-
+    if incoming.hackernews.enabled:
+        target.hackernews.enabled = True
+    if (reddit_subreddits_added or reddit_users_added) and incoming.reddit.enabled:
+        target.reddit.enabled = True
+    if telegram_added and incoming.telegram.enabled:
+        target.telegram.enabled = True
     return merged
 
 
-def _merge_source_list(new_sources, existing_sources, key):
-    """Merge and deduplicate sources without replacing existing settings."""
-    merged_by_key = {}
-    for source in existing_sources or []:
+def _append_new(existing, additions, key) -> bool:
+    """Existing targets may intentionally appear under multiple profiles."""
+    seen = {key(source) for source in existing}
+    added = False
+    for source in additions:
         source_key = key(source)
-        merged_by_key.setdefault(source_key, source.model_copy(deep=True))
-    for source in new_sources or []:
-        source_key = key(source)
-        merged_by_key.setdefault(source_key, source.model_copy(deep=True))
-    return list(merged_by_key.values())
+        if source_key not in seen:
+            existing.append(source.model_copy(deep=True))
+            seen.add(source_key)
+            added = True
+    return added
 
 
 def _gh_key(src: GitHubSourceConfig) -> str:
@@ -488,23 +476,26 @@ def main():
     # Step 5: Interactive source selection
     selected = select_sources(preset_sources, ai_sources)
 
-    if not selected:
-        console.print("[yellow]No sources selected. Adding HackerNews as default.[/yellow]")
-
     # Step 6: Build config
     config = build_config(ai_config, selected)
 
     # Merge with existing config if present
     try:
         existing = storage.load_config()
-        if Confirm.ask(
-            "\nExisting config.json found. Merge new sources into it?",
-            default=True,
-            console=console,
-        ):
-            config = merge_configs(config, existing)
     except FileNotFoundError:
-        pass
+        existing = None
+
+    if existing is not None and Confirm.ask(
+        "\nExisting config.json found. Merge new sources into it?",
+        default=True,
+        console=console,
+    ):
+        config = merge_configs(config, existing)
+        if not selected:
+            console.print("[yellow]No sources selected. Keeping the existing HackerNews setting.[/yellow]")
+    elif not selected:
+        config.sources.hackernews.enabled = True
+        console.print("[yellow]No sources selected. Adding HackerNews as default.[/yellow]")
 
     # Save
     path = storage.save_config(config, backup=True)
@@ -523,22 +514,4 @@ def main():
 
 def _count_sources(config: Config) -> int:
     """Count total number of enabled sources."""
-    count = 0
-    count += len([s for s in config.sources.github if s.enabled])
-    if config.sources.hackernews.enabled:
-        count += 1
-    count += len([s for s in config.sources.rss if s.enabled])
-    if config.sources.reddit.enabled:
-        count += len([s for s in config.sources.reddit.subreddits if s.enabled])
-        count += len([s for s in config.sources.reddit.users if s.enabled])
-    if config.sources.telegram.enabled:
-        count += len([s for s in config.sources.telegram.channels if s.enabled])
-    if config.sources.twitter and config.sources.twitter.enabled:
-        count += len(config.sources.twitter.users) + len(config.sources.twitter.keywords)
-    if config.sources.openbb and config.sources.openbb.enabled:
-        count += len([s for s in config.sources.openbb.watchlists if s.enabled])
-    if config.sources.gdelt and config.sources.gdelt.enabled:
-        count += 1
-    if config.sources.google_news and config.sources.google_news.enabled:
-        count += 1
-    return count
+    return sum(config.sources.enabled_target_counts().values())

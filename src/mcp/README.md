@@ -67,12 +67,49 @@ Each run writes artifacts under `data/mcp-runs/<run_id>/`:
 - `enriched_items.json`
 - `summary-<lang>.md`
 
+Both `hz_fetch_items` and `hz_run_pipeline` use
+`collection.time_window_hours` when `hours` is omitted or null (24 hours by
+default in the config). An explicit positive `hours` overrides the setting,
+just like the CLI's `--hours`.
+
+When `language` is omitted or null, `hz_generate_summary` and `hz_send_webhook`
+use the first entry in `ai.languages` (`en` if empty). `hz_get_run_summary`
+reads the most recently generated language for that run (`zh` for legacy runs
+without language metadata). Pass `language` explicitly to select another version.
+
 Fetch responses and run metadata include `fetch_status` and `fetch_report`.
 Source reports preserve named failures, including partial failures within a
 source type (for example, one unavailable RSS feed among several working feeds).
 `hz_fetch_items` creates a new run. A supplied `run_id` must be unused; a
 collision returns `HZ_RUN_ID_EXISTS` and leaves the existing run artifacts
 unchanged. Continue a staged run with the `run_id` returned by the fetch step.
+Scoring, filtering, enrichment and summary generation reuse the workspace and
+config paths recorded at fetch time. The config is reloaded at each stage.
+Explicit paths override the defaults for that call only. Switching workspaces
+without specifying `config_path` uses the new workspace's `data/config.json`.
+
+Like the CLI, `hz_run_pipeline` stops before scoring if there is no new content.
+It returns the fetch report, `null` for skipped stages, and an empty `summaries`
+list. If every attempted source failed, it returns `HZ_FETCH_FAILED` with the
+`run_id` and fetch report instead. `hz_fetch_items` still returns diagnostics
+in both cases. If scoring and filtering leave no items, the pipeline generates
+an empty digest as usual.
+
+As in the CLI, enriched summaries include only items with an artifact in the
+requested language. If every selected item fails enrichment, `hz_enrich_items`
+and `hz_run_pipeline` return `HZ_ENRICHMENT_FAILED`. The filtered items and
+failure details remain available. Retry `hz_enrich_items` before generating a
+summary for that run. To skip enrichment intentionally, use `enrich: false`
+on a new pipeline run.
+
+`total_fetched` in a summary counts entries before cross-source deduplication
+(`raw_before_merge`). `fetched` counts the items saved for scoring after merging.
+
+Rerunning a stage replaces its output and clears later stages, their statistics,
+and all saved run summaries. For example, scoring again keeps the raw items but
+discards earlier filtering and enrichment results. By default, `hz_generate_summary`
+uses the last available stage in `raw → scored → filtered → enriched` order,
+even when that stage contains no items.
 
 ## Design Principles
 

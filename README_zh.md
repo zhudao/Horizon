@@ -4,8 +4,12 @@
 
 <p><strong>你只需享受新闻，剩下交给 Horizon。</strong></p>
 
-<a href="https://trendshift.io/repositories/22864?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22864" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/22864/daily" alt="Thysrael%2FHorizon | Trendshift" width="250" height="55"/></a>
-<a href="https://trendshift.io/repositories/22864?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22864" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/22864/daily?language=Python" alt="Thysrael%2FHorizon | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/22864?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-22864" target="_blank" rel="noopener noreferrer">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/repositories/22864?theme=dark"/>
+    <img src="https://trendshift.io/api/badge/repositories/22864" alt="Thysrael/Horizon | Trendshift" width="250" height="55"/>
+  </picture>
+</a>
 <a href="https://hellogithub.com/repository/Thysrael/Horizon" target="_blank"><img src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=7a4b606e28e4477998d35851cf4fdddf&claim_uid=rtjnLkYT7ziQJUG" alt="Featured｜HelloGitHub" style="width: 250px; height: 54px;" width="250" height="54" /></a>
 <br>
 
@@ -78,7 +82,7 @@
 ## 版本亮点
 
 <!-- whats-new:start -->
-- **[v2.0.0 — Custom Processing Profiles](https://github.com/Thysrael/Horizon/releases/tag/v2.0.0)**
+- **[v2.0.0: Custom Profiles](https://github.com/Thysrael/Horizon/releases/tag/v2.0.0)**
 <!-- whats-new:end -->
 
 [全部版本 →](https://github.com/Thysrael/Horizon/releases) · [更新日志](CHANGELOG.md)
@@ -124,7 +128,7 @@
 | **RSS / Atom** | 任意 RSS 或 Atom 订阅源（支持全文提取） | — |
 | **Reddit** | Subreddit 帖子 + 用户动态 | 支持（前 N 条评论） |
 | **Telegram** | 公开频道消息 | — |
-| **Twitter / X** | 用户推文 + 关键词搜索（Apify） | 支持（前 N 条回复） |
+| **Twitter / X** | 用户推文（Apify 或 [Playwright](docs/twitter-cookies.md)）；关键词搜索（仅 Apify） | 前 N 条回复（仅 Apify） |
 | **GitHub** | 用户动态 & 仓库 Release | — |
 | **OpenBB** | 按观察列表 / Provider 抓取金融公司新闻 | — |
 | **GDELT** | 按查询词搜索新闻 | — |
@@ -301,6 +305,7 @@ cp data/config.example.json data/config.json  # 自定义信息源
 | [升级到 2.0](docs/upgrading.md) | 从旧版（`1.x`）配置升级到 Horizon 2.0 的迁移步骤 |
 | [评分机制](docs/scoring.md) | Horizon 如何按 0–10 分评估和排序内容 |
 | [抓取器](docs/scrapers.md) | 信息源抓取器实现与扩展说明 |
+| [Twitter / X Cookie 配置指南](docs/twitter-cookies.md) | 使用 Playwright 和已登录的 X 账号获取用户推文，无需支付 Apify 费用 |
 | [内容提取器](docs/extractors.md) | RSS 全文提取（`trafilatura`、Firecrawl、Outcrawl、SpecStream） |
 | [MCP 工具](src/mcp/README.md) | MCP 客户端可调用的工具说明 |
 | [Agent Skill](docs/agent-skill.md) | 让 AI 助手配置、运行、定制、定时投递和扩展 Horizon |
@@ -316,6 +321,7 @@ Horizon 是一个业余时间维护的开源项目。如果你愿意支持这个
 | [<img src="docs/assets/ofoxai-logo.svg" alt="OfoxAI" width="220" />](https://ofox.ai/?utm_source=github&utm_medium=sponsorship&utm_content=horizon) | OfoxAI 是统一的 AI API 平台，汇集多家文本、图像和视频模型，支持 OpenAI 兼容接口及 Anthropic、Gemini 原生接口。开发者可通过一个平台为 AI 应用、智能体和内容创作接入模型，按任务选择合适的能力。<br><br>[探索 OfoxAI 模型与 API →](https://ofox.ai/?utm_source=github&utm_medium=sponsorship&utm_content=horizon) |
 | [<img src="docs/assets/astraflow-logo.png" alt="星图 AstraFlow" width="100" />](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_Horizon) | 感谢星图 AstraFlow 赞助 Horizon！AstraFlow 是 UCloud 推出的模型服务平台，汇集 200+ 主流大模型及视频生成模型，在一个平台完成文本与视频生成。支持按 Key 级别计费，调用明细可查。<br><br>企业接入｜完成企业认证后，如有前沿模型的需求接入需求，可联系平台咨询具体事项。<br><br>Horizon 用户专属福利：通过[专属链接领取 50 元算力金](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_Horizon)，体验模型调用与内容创作。 |
 | <a href="https://apixo.ai/zh?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=brand_mention" target="_blank"><img src="docs/assets/apixo-ai-stacked-on-black.png" width="90" alt="APIXO AI: 一站式 AI 视频制作与多模态创作平台"></a> | **[APIXO AI](https://apixo.ai/zh?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=brand_mention)：一站式 AI 视频制作与多模态创作平台**<br>在网页端畅快生成 4K 超清视频与高质量图像，亦可通过企业级 API 轻松集成。<br>🔥 **[Seedream 5.5](https://apixo.ai/zh/models/seedream-5-5?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=seedream_5_5) 旗舰文生图 API 官价七折，低至 $0.014/张起！**<br>中国开发者免海外信用卡、支持银联即开即用，注册即赠免费体验额度。<br>👉 **[查看 APIXO 黑五特惠活动，最高立省 40% →](https://apixo.ai/zh/deals/black-friday?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=black_friday)** |
+| [<img src="docs/assets/apinebula-logo.png" alt="APINEBULA" width="220" />](https://apinebula.cc/ref/2135f66b60761eb2) | 感谢 APINEBULA 赞助本项目！APINEBULA 是银河录像局旗下的企业级 AI 聚合平台，背靠大平台资源，面向开发者、团队与企业用户提供稳定、高性价比的大模型 API 接入服务。平台聚合 Claude、GPT、Gemini 等主流满血模型，一个接口，接入全球顶尖 AI 大模型，各大模型价格低至 0.6 折起，6.3Astra 限时 0.47 折，支持企业级高并发、正式合同、对公打款与开票服务！<br><br>使用[此链接](https://apinebula.cc/ref/2135f66b60761eb2)注册并在充值时填写 `Horizon` 优惠码可享**九折优惠**！ |
 
 ## 交流群
 

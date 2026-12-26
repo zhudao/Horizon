@@ -4,8 +4,12 @@
 
 <p><strong>ニュースそのものを楽しもう。あとはHorizonにおまかせを</strong></p>
 
-<a href="https://trendshift.io/repositories/22864?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22864" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/22864/daily" alt="Thysrael%2FHorizon | Trendshift" width="250" height="55"/></a>
-<a href="https://trendshift.io/repositories/22864?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22864" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/22864/daily?language=Python" alt="Thysrael%2FHorizon | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/22864?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-22864" target="_blank" rel="noopener noreferrer">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/repositories/22864?theme=dark"/>
+    <img src="https://trendshift.io/api/badge/repositories/22864" alt="Thysrael/Horizon | Trendshift" width="250" height="55"/>
+  </picture>
+</a>
 <a href="https://hellogithub.com/repository/Thysrael/Horizon" target="_blank"><img src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=7a4b606e28e4477998d35851cf4fdddf&claim_uid=rtjnLkYT7ziQJUG" alt="Featured｜HelloGitHub" style="width: 250px; height: 54px;" width="250" height="54" /></a>
 <br>
 
@@ -78,7 +82,7 @@
 ## 新着情報
 
 <!-- whats-new:start -->
-- **[v2.0.0 — Custom Processing Profiles](https://github.com/Thysrael/Horizon/releases/tag/v2.0.0)**
+- **[v2.0.0: Custom Profiles](https://github.com/Thysrael/Horizon/releases/tag/v2.0.0)**
 <!-- whats-new:end -->
 
 [すべてのリリース →](https://github.com/Thysrael/Horizon/releases) · [変更履歴](CHANGELOG.md)
@@ -124,7 +128,7 @@
 | **RSS / Atom** | 任意のRSSまたはAtomフィード（全文抽出に対応） | — |
 | **Reddit** | サブレディット + ユーザー投稿 | あり（上位N件のコメント） |
 | **Telegram** | 公開チャンネルのメッセージ | — |
-| **Twitter / X** | ユーザーの投稿 + キーワード検索（Apify） | あり（上位N件の返信） |
+| **Twitter / X** | ユーザーの投稿（Apify または [Playwright](docs/twitter-cookies.md)）、キーワード検索（Apify のみ） | 上位 N 件の返信（Apify のみ） |
 | **GitHub** | ユーザーイベント & リポジトリのリリース | — |
 | **OpenBB** | ウォッチリスト/プロバイダー別の企業金融ニュース | — |
 | **GDELT** | クエリに一致するニュース | — |
@@ -301,6 +305,7 @@ cp data/config.example.json data/config.json  # 情報源をカスタマイズ
 | [2.0へのアップグレード](docs/upgrading.md) | 旧バージョン（`1.x`）の設定からHorizon 2.0へ移行する手順 |
 | [スコアリング](docs/scoring.md) | Horizonが0–10スケールで記事を評価・ランク付けする方法 |
 | [スクレイパー](docs/scrapers.md) | 情報源スクレイパーの詳細と拡張ノート |
+| [Twitter / X Cookie ガイド](docs/twitter-cookies.md) | Playwright とログイン済みの X アカウントでユーザーの投稿を取得（Apify の利用料は不要） |
 | [コンテンツエクストラクター](docs/extractors.md) | RSS情報源の全文抽出（`trafilatura`、Firecrawl、Outcrawl、SpecStream） |
 | [MCPツール](src/mcp/README.md) | MCP互換クライアント向けのツールリファレンス |
 | [Agent Skill](docs/agent-skill.md) | AIアシスタントによるHorizonの設定、実行、カスタマイズ、定期配信、拡張 |
@@ -316,6 +321,7 @@ Horizonは余暇に運営されているオープンソースプロジェクト�
 | [<img src="docs/assets/ofoxai-logo.svg" alt="OfoxAI" width="220" />](https://ofox.ai/?utm_source=github&utm_medium=sponsorship&utm_content=horizon) | OfoxAIは、複数のプロバイダーのテキスト・画像・動画モデルを集約した統合AI APIプラットフォームです。OpenAI互換インターフェースに加え、AnthropicとGeminiのネイティブインターフェースにも対応しています。開発者はひとつのプラットフォームを通じて、AIアプリケーション、エージェント、コンテンツ制作にモデルを組み込み、タスクに適した機能を選択できます。<br><br>[OfoxAIのモデルとAPIを見る →](https://ofox.ai/?utm_source=github&utm_medium=sponsorship&utm_content=horizon) |
 | [<img src="docs/assets/astraflow-logo.png" alt="AstraFlow" width="100" />](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_Horizon) | Horizonをご支援いただいているAstraFlowに感謝します！AstraFlowはUCloudが提供するモデルプラットフォームで、200以上の主要AIモデルや動画生成モデルを集約し、テキストと動画の生成をひとつのプラットフォームで利用できます。キー単位の課金と詳細な利用履歴の確認に対応しています。<br><br>Horizonユーザー向け特典：[専用リンクから50人民元分のコンピューティングクレジットを受け取る](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_Horizon)。モデルAPIやコンテンツ制作をお試しいただけます。 |
 | <a href="https://apixo.ai/ja?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=brand_mention" target="_blank"><img src="docs/assets/apixo-ai-stacked-on-black.png" width="90" alt="APIXO AI: オールインワン AI 動画生成・マルチモーダル創作プラットフォーム"></a> | **[APIXO AI](https://apixo.ai/ja?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=brand_mention): オールインワン AI 動画生成・マルチモーダル創作プラットフォーム**<br>高品質な4K動画・画像をWebで素早く生成。エンタープライズAPI経由の自動化ワークフローにも対応。<br>🔥 **[Seedream 5.5](https://apixo.ai/ja/models/seedream-5-5?utm_source=github&utm_medium=sponsorship&utm_campaign=horizon&utm_content=seedream_5_5) 画像生成API 公式価格の30%OFF、1枚わずか $0.014 から！**<br>👉 **[APIXO ブラックフライデー特別セールを見る →](https://apixo.ai/ja/deals/black-friday?utm_source=github&utm_medium=sponsorship&utm_content=black_friday)** |
+| [<img src="docs/assets/apinebula-logo.png" alt="APINEBULA" width="220" />](https://apinebula.cc/ref/2135f66b60761eb2) | Horizonをご支援いただいているAPINEBULAに感謝します！APINEBULAは、galaxydvdが運営する企業向けAIプラットフォームです。開発者、チーム、企業は、ひとつのAPIでClaude、GPT、Geminiなどの主要モデルをフルスペックで利用できます。料金は定価の6%からで、6.3Astraは期間限定で定価の4.7%です。多数の同時リクエストに対応し、法人契約、法人名義での銀行振込、請求書発行も可能です。<br><br>[こちらのリンク](https://apinebula.cc/ref/2135f66b60761eb2)から登録し、チャージ時にクーポンコード `Horizon` を入力すると**10%オフ**になります。 |
 
 ## コミュニティ
 

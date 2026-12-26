@@ -581,6 +581,31 @@ class SourcesConfig(BaseModel):
     gdelt: Optional[GDELTConfig] = None
     google_news: Optional[GoogleNewsConfig] = None
 
+    def enabled_target_counts(self) -> dict[str, int]:
+        """Count configured targets, not empty source sections or fetched stories."""
+        counts = {}
+        for name, definition in SOURCE_REGISTRY.items():
+            source = getattr(self, definition.config_field)
+            if definition.config_is_list:
+                count = sum(item.enabled for item in source)
+            elif source is None or not source.enabled:
+                continue
+            elif isinstance(source, TwitterConfig):
+                count = sum(bool(value.strip()) for value in (*source.users, *source.keywords))
+            elif isinstance(source, OpenBBConfig):
+                count = sum(w.enabled and bool(w.symbols) for w in source.watchlists)
+            elif isinstance(source, (GDELTConfig, GoogleNewsConfig)):
+                count = int(bool(source.query.strip()))
+            elif definition.item_fields:
+                count = sum(
+                    item.enabled for field in definition.item_fields for item in getattr(source, field)
+                )
+            else:
+                count = 1
+            if count:
+                counts[name] = count
+        return counts
+
 
 class WebhookConfig(BaseModel):
     """Webhook notification configuration."""
@@ -594,13 +619,16 @@ class WebhookConfig(BaseModel):
     headers: Optional[str] = None  # Custom headers, "Key: Value" per line
     delivery: Literal["summary", "summary_and_items"] = "summary"
     overview_position: Literal["first", "last"] = "first"
-    platform: Literal["generic", "feishu", "lark", "dingtalk", "slack", "discord"] = "generic"
+    platform: Literal["generic", "feishu", "lark", "dingtalk", "slack", "discord", "wecom"] = "generic"
     layout: Literal["markdown", "collapsible"] = "markdown"
     fallback_layout: Literal["markdown", "collapsible"] = (
         "markdown"  # Layout to use when the requested layout is unsupported
     )
     languages: Optional[List[str]] = (
         None  # Optional language filter for webhook delivery; defaults to all AI languages
+    )
+    published_url: Optional[str] = (
+        None  # Optional published digest URL template; #{date}, #{language} placeholders
     )
     enabled: bool = False
 

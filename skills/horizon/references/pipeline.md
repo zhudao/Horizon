@@ -76,14 +76,17 @@ source, model call, or environment check succeeded. The helper preserves native
 results, just like MCP. An exception produces `ok: false` and exit 1; argument
 syntax errors use argparse's exit 2.
 
-- **Empty fetch:** distinguish no matching entries from reported fetch failures.
-  Read source diagnostics before changing thresholds. `run_pipeline` cannot
-  score an empty input; locate its new run with `list_runs` if it stops there.
+- **Empty fetch:** `run_pipeline` stops before scoring and returns the `run_id`
+  with `summaries: []`. Check `fetch.fetch_report` for partial failures. If all
+  attempted sources failed, use the `run_id` in the `HZ_FETCH_FAILED` message
+  with `get_run_meta` to inspect source diagnostics.
 - **Nothing selected:** inspect scores, thresholds, category caps, and routing.
   Skip enrichment for an empty filtered stage; render it to report the outcome.
-- **Partial enrichment:** report failed items and inspect language artifacts.
-  For total enrichment failure, the service removes the enriched stage; an
-  explicit render from `filtered` yields a reduced digest. Label that result.
+- **Partial enrichment:** report failed items. Each enriched summary includes
+  only stories with an artifact in that language.
+- **Total enrichment failure:** `HZ_ENRICHMENT_FAILED` blocks publication.
+  Inspect `get_run_meta`, fix the cause, then retry `enrich_items` from
+  `filtered` before generating the digest.
 - **Changed threshold/quota:** reuse `scored`, then filter, enrich, and render.
 - **Changed rubric/routing:** rescore `raw`, then regenerate downstream stages.
 - **Changed enrichment prompt/languages:** reuse `filtered`, then enrich/render.

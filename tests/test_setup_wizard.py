@@ -99,8 +99,8 @@ def test_build_config_hackernews_follows_selection_and_count():
 
     assert rss_config.sources.hackernews.enabled is False
     assert wizard._count_sources(rss_config) == 1
-    assert default_config.sources.hackernews.enabled is True
-    assert wizard._count_sources(default_config) == 1
+    assert default_config.sources.hackernews.enabled is False
+    assert wizard._count_sources(default_config) == 0
     assert default_config.processing.profile_settings["tech-news"].threshold == 7.0
     assert default_config.processing.profile_settings["tech-blog"].topic_dedup is False
     assert default_config.digest.profile_order == [
@@ -108,6 +108,45 @@ def test_build_config_hackernews_follows_selection_and_count():
         "tech-blog",
         "finance-news",
     ]
+
+
+def test_merge_only_deduplicates_additions_and_preserves_existing_routes():
+    existing = Config.model_validate({
+        "ai": {"provider": "ollama", "model": "test", "api_key_env": ""},
+        "sources": {
+            "rss": [
+                {"name": profile, "url": "https://example.com/feed", "profile": profile}
+                for profile in ("tech-news", "tech-blog")
+            ],
+            "reddit": {"subreddits": [{"subreddit": "python", "sort": sort} for sort in ("hot", "new")]},
+        },
+    })
+    channel = {"type": "telegram", "config": {"channel": "updates"}}
+    additions = wizard.build_config(existing.ai, [channel, channel])
+
+    merged = wizard.merge_configs(additions, existing)
+
+    assert [feed.profile for feed in merged.sources.rss] == ["tech-news", "tech-blog"]
+    assert [sub.sort for sub in merged.sources.reddit.subreddits] == ["hot", "new"]
+    assert [entry.channel for entry in merged.sources.telegram.channels] == ["updates"]
+    assert not existing.sources.telegram.channels
+    assert merged.sources.rss[0] is not existing.sources.rss[0]
+    assert merged.sources.telegram.channels[0] is not additions.sources.telegram.channels[0]
+
+
+def test_source_count_excludes_empty_and_disabled_targets():
+    config = Config.model_validate({
+        "ai": {"provider": "ollama", "model": "test", "api_key_env": ""},
+        "sources": {
+            "hackernews": {"enabled": False},
+            "reddit": {"users": [{"username": "alice"}], "subreddits": [{"subreddit": "python"}]},
+            "twitter": {"users": ["bob", " "], "keywords": ["AI"]},
+            "openbb": {"watchlists": [{"name": "empty"}, {"name": "off", "symbols": ["A"], "enabled": False}]},
+            "google_news": {"enabled": True, "query": " "},
+        },
+    })
+
+    assert wizard._count_sources(config) == 4
 
 
 def test_merge_configs_preserves_all_existing_configuration_and_deduplicates_lists():
@@ -186,6 +225,31 @@ def test_merge_configs_preserves_all_existing_configuration_and_deduplicates_lis
     assert merged.sources.reddit.users[0].fetch_limit == 3
     assert merged.sources.telegram.channels[0].enabled is False
     assert merged.sources.telegram.channels[0].fetch_limit == 7
+
+
+def test_merge_configs_enables_sources_when_new_targets_are_added():
+    existing = Config.model_validate({
+        "ai": {"provider": "ollama", "model": "old", "api_key_env": ""},
+        "sources": {
+            "hackernews": {"enabled": False},
+            "reddit": {"enabled": False},
+            "telegram": {"enabled": False},
+        },
+    })
+    new = wizard.build_config(
+        AIConfig(provider=AIProvider.OLLAMA, model="new", api_key_env=""),
+        [
+            {"type": "hackernews", "config": {}},
+            {"type": "reddit_subreddit", "config": {"subreddit": "python"}},
+            {"type": "telegram", "config": {"channel": "updates"}},
+        ],
+    )
+
+    merged = wizard.merge_configs(new, existing)
+
+    assert merged.sources.hackernews.enabled is True
+    assert merged.sources.reddit.enabled is True
+    assert merged.sources.telegram.enabled is True
 
 
 def test_data_dir_and_config_flags_are_forwarded_to_storage_and_presets(monkeypatch, tmp_path):
@@ -279,3 +343,33 @@ def test_log_level_flag_is_forwarded_to_configure_logging(monkeypatch):
         wizard.main()
 
     assert logging_calls == ["DEBUG"]
+
+
+@pytest.mark.parametrize(
+    "previous, merge, selected, expected",
+    [
+        pytest.param(None, False, [], True, id="fresh-default"),
+        pytest.param(False, False, [], True, id="replace-default"),
+        pytest.param(False, True, [], False, id="keep-disabled"),
+        pytest.param(True, True, [], True, id="keep-enabled"),
+        pytest.param(False, True, [{"type": "hackernews"}], True, id="explicit-selection"),
+    ],
+)
+def test_wizard_saves_hackernews_setting(monkeypatch, tmp_path, previous, merge, selected, expected):
+    ai = AIConfig(provider=AIProvider.OLLAMA, model="test", api_key_env="")
+    storage = wizard.StorageManager(data_dir=str(tmp_path))
+    if previous is not None:
+        storage.save_config(Config(ai=ai, sources={"hackernews": {"enabled": previous}}))
+
+    monkeypatch.setattr("sys.argv", ["horizon-wizard", "--data-dir", str(tmp_path)])
+    monkeypatch.setattr(wizard, "configure_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(wizard, "configure_ai", lambda: ai)
+    monkeypatch.setattr(wizard, "get_interests", lambda: "test")
+    monkeypatch.setattr(wizard, "load_presets", lambda **kwargs: {"domains": []})
+    monkeypatch.setattr(wizard, "_ai_recommendations_available", lambda config: False)
+    monkeypatch.setattr(wizard, "select_sources", lambda *args: selected)
+    monkeypatch.setattr(wizard.Confirm, "ask", lambda *args, **kwargs: merge)
+
+    wizard.main()
+
+    assert storage.load_config().sources.hackernews.enabled is expected

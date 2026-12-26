@@ -12,13 +12,13 @@ from datetime import datetime, timezone
 from typing import Any, List, Optional, Union, cast
 import httpx
 
-from ..ai.markdown_utils import clean_app_summary_markdown
-from ..console_icons import get_icons
-from ..models import ContentItem, WebhookConfig
 from ..ai.localization import get_labels
+from ..ai.markdown_utils import clean_app_summary_markdown
 from ..ai.summarizer import DailySummarizer
-from ..url_security import UnsafeURLError, safe_request, validate_http_url
-from . import feishu
+from ..cli.icons import get_icons
+from ..common.url_security import UnsafeURLError, safe_request, validate_http_url
+from ..models import ContentItem, WebhookConfig
+from . import feishu, wecom
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +301,12 @@ class WebhookNotifier:
     ) -> tuple[str, str | None, dict[str, str]]:
         """Render the final request URL, body, and headers for the given variables."""
         request_url = cast(str, _render(self.url or "", variables))
+        headers = _extract_headers(self.config.headers)
+        card = variables.get("_wecom_card")
+        if card is not None:
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+            headers["Content-Type"] = "application/json"
+            return request_url, card.render(), headers
 
         content_type = "application/x-www-form-urlencoded"
         body_content = None
@@ -308,6 +314,8 @@ class WebhookNotifier:
         if not raw_body and self._can_use_feishu_collapsible():
             # Failure and manual notifications carry no pre-built card.
             raw_body = feishu.TEXT_CARD_TEMPLATE
+        if not raw_body and self._is_wecom():
+            raw_body = wecom.DEFAULT_MARKDOWN_BODY
         body_variables = _prepare_variables_for_body(raw_body, variables)
 
         if raw_body:
@@ -325,24 +333,36 @@ class WebhookNotifier:
                     except json.JSONDecodeError:
                         pass
 
-        headers = _extract_headers(self.config.headers)
         headers["Content-Type"] = content_type
         return request_url, body_content, headers
 
     def _can_use_feishu_collapsible(self) -> bool:
         """Return whether this notifier should render Feishu collapsible cards."""
-        platform = getattr(self.config, "platform", "generic")
-        layout = getattr(self.config, "layout", "markdown")
-        return platform.lower() in {"feishu", "lark"} and layout == "collapsible"
+        return (
+            self.config.platform in {"feishu", "lark"}
+            and self.config.layout == "collapsible"
+        )
+
+    def _is_wecom(self) -> bool:
+        """Return whether this notifier targets a WeCom group robot webhook."""
+        return self.config.platform == "wecom"
 
     def build_preview(self, variables: dict) -> dict[str, Any]:
         """Build the fully rendered request for dry-run preview."""
         request_url, body_content, headers = self._render_request_components(variables)
-        return {
+        preview = {
             "url": redact_url(request_url),
             "body": body_content,
             "headers": redact_headers(headers),
         }
+        card = variables.get("_wecom_card")
+        if card and card.filename and body_content:
+            upload_url = wecom.upload_media_url(request_url)
+            preview["wecom_attachment_upload"] = {
+                "url": redact_url(upload_url) if upload_url else None,
+                "filename": card.filename,
+            }
+        return preview
 
     def build_daily_summary_messages(
         self,
@@ -354,8 +374,7 @@ class WebhookNotifier:
         summarizer: DailySummarizer,
     ) -> List[dict[str, Any]]:
         """Build the variables for all webhook messages for one language."""
-        webhook_languages = getattr(self.config, "languages", None)
-        if webhook_languages and lang not in webhook_languages:
+        if self.config.languages and lang not in self.config.languages:
             return []
 
         base_vars = {
@@ -377,8 +396,7 @@ class WebhookNotifier:
             )
             return [{**base_vars, **message}]
 
-        delivery = getattr(self.config, "delivery", "summary")
-        if delivery == "summary_and_items":
+        if self.config.delivery == "summary_and_items":
             item_messages: List[dict[str, Any]] = []
             overview = summarizer.generate_webhook_overview(
                 important_items,
@@ -426,19 +444,25 @@ class WebhookNotifier:
                         }
                     )
 
-            if getattr(self.config, "overview_position", "first") == "last":
+            if self.config.overview_position == "last":
                 return list(reversed(item_messages)) + [overview_message]
 
             return [overview_message] + item_messages
 
-        return [
-            {
-                **base_vars,
-                "message_title": get_labels(lang)["title_daily"].format(date=date),
-                "message_kind": "summary",
-                "summary": summary,
-            }
-        ]
+        message = {
+            **base_vars,
+            "message_title": get_labels(lang)["title_daily"].format(date=date),
+            "message_kind": "summary",
+            "summary": summary,
+        }
+        if self._is_wecom():
+            _, body, _ = self._render_request_components(message)
+            if wecom.needs_card(body):
+                message["message_kind"] = "wecom_card"
+                message["_wecom_card"] = wecom.build_digest_card(
+                    message, important_items, summarizer, self.config.published_url
+                )
+        return [message]
 
     async def notify(self, variables: dict) -> WebhookDeliveryResult:
         """Send a webhook notification with template variable substitution.
@@ -479,6 +503,31 @@ class WebhookNotifier:
 
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
+                card = variables.get("_wecom_card")
+                if card and not body_content:
+                    return WebhookDeliveryResult(
+                        WebhookDeliveryStatus.SKIPPED, detail="WeCom card requires a link to open."
+                    )
+                if card and card.filename:
+                    upload_url = wecom.upload_media_url(request_url)
+                    if not upload_url:
+                        return WebhookDeliveryResult(
+                            WebhookDeliveryStatus.SKIPPED, detail="Cannot derive WeCom upload URL."
+                        )
+                    upload = await safe_request(
+                        client, "POST", upload_url, **card.upload_options(variables["summary"], headers)
+                    )
+                    if not upload.is_success:
+                        return self._handle_response_status(upload, redact_url(upload_url))
+                    media_id = wecom.uploaded_media_id(upload.text)
+                    if not media_id:
+                        detail = self._check_body_error_code(upload.text) or "WeCom upload returned no media_id."
+                        detail = detail[:_MAX_RESPONSE_DETAIL_CHARS]
+                        self.console.print(f"[yellow]{detail}[/yellow]")
+                        return WebhookDeliveryResult(
+                            WebhookDeliveryStatus.PLATFORM_FAILURE, status_code=upload.status_code, detail=detail,
+                        )
+                    body_content = card.render(media_id)
                 if body_content is None:
                     response = await safe_request(
                         client, "GET", request_url, headers=headers
@@ -542,6 +591,7 @@ class WebhookNotifier:
         response appears successful.
 
         Checked patterns:
+        - WeCom: {"errcode": non-zero, "errmsg": "..."}
         - Feishu/Lark: {"code": non-zero, "msg": "..."} or {"StatusCode": non-zero}
         - DingTalk: {"errcode": non-zero, "errmsg": "..."}
         - Slack/Discord: {"ok": false}
@@ -553,14 +603,20 @@ class WebhookNotifier:
         if not isinstance(data, dict):
             return None
 
-        platform = (self.config.platform or "").lower()
-        check_all = platform in ("", "generic")
+        platform = self.config.platform
+        check_all = platform == "generic"
 
         if platform in ("feishu", "lark") or check_all:
             code = data.get("code") or data.get("StatusCode")
             if code is not None and code != 0:
                 msg = data.get("msg") or data.get("StatusMessage") or ""
                 return f"Feishu/Lark error (code={code}): {msg}"
+
+        if platform == "wecom":
+            errcode = data.get("errcode")
+            if errcode is not None and errcode != 0:
+                msg = data.get("errmsg") or ""
+                return f"WeCom error (errcode={errcode}): {msg}"
 
         if platform == "dingtalk" or check_all:
             errcode = data.get("errcode")
@@ -659,11 +715,8 @@ class WebhookNotifier:
         date: str,
         lang: str,
         summarizer: DailySummarizer,
-    ) -> None:
-        """Send daily summary webhook notification.
-
-        Handles language filtering, delivery mode (summary vs summary_and_items),
-        and variable construction internally.
+    ) -> list[WebhookDeliveryResult]:
+        """Return one result per message in delivery order, or [] for a filtered language.
 
         Args:
             summary: Full markdown summary text
@@ -686,13 +739,12 @@ class WebhookNotifier:
                 f"{self.icons['webhook_skip']} Skipping {lang.upper()} webhook notification "
                 f"(filtered by webhook.languages)"
             )
-            return
+            return []
 
         self.console.print(
             f"{self.icons['webhook']} Sending {lang.upper()} webhook notification..."
         )
-        for message in messages:
-            await self.notify(message)
+        return [await self.notify(message) for message in messages]
 
     async def send_failure(
         self,

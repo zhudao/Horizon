@@ -21,13 +21,12 @@ except ImportError:
 
 from rich.console import Console
 
-from ..ai.markdown_utils import clean_app_summary_markdown
+from ..ai.localization import is_rtl
+from ..ai.markdown_utils import MARKDOWN_BACKSLASH_RE, clean_app_summary_markdown
 from ..models import EmailConfig
 
 logger = logging.getLogger(__name__)
 
-# Undoes the summarizer's Markdown escapes inside code spans.
-_MARKDOWN_BACKSLASH_RE = re.compile(r"\\([\\`*_{}\[\]()<>#!|+.-])")
 _LIST_ITEM = r"[ \t]*(?:\d+[.)]|[-*+])[ \t]"
 _LIST_AFTER_TEXT_RE = re.compile(rf"(?m)^((?!{_LIST_ITEM}).*\S.*)\n(?={_LIST_ITEM})")
 
@@ -68,7 +67,7 @@ if markdown is not None:
                     .replace("&gt;", ">")
                     .replace("&amp;", "&")
                 )
-                code = html.unescape(_MARKDOWN_BACKSLASH_RE.sub(r"\1", raw))
+                code = html.unescape(MARKDOWN_BACKSLASH_RE.sub(r"\1", raw))
                 element.text = markdown.util.AtomicString(markdown.util.code_escape(code))
             return element, start, end
 
@@ -90,6 +89,16 @@ def _search_unseen_subject(mail: imaplib.IMAP4, keyword: str):
     # imaplib encodes arguments as ASCII; other text has to go as a literal.
     mail.literal = keyword.encode("utf-8")
     return mail.search("UTF-8", "UNSEEN", "SUBJECT")
+
+
+def _fetch_messages(mail: imaplib.IMAP4, message_ids: set[bytes]):
+    """Yield one decoded message per IMAP sequence number, oldest first."""
+    for message_id in sorted(message_ids, key=int):
+        _, data = mail.fetch(message_id, "(RFC822)")
+        for part in data:
+            if isinstance(part, tuple):
+                yield email.message_from_bytes(part[1], policy=default)
+                break
 
 
 def _render_email_markdown(value: str) -> str:
@@ -129,87 +138,53 @@ class EmailManager:
             status, _ = mail.select("INBOX")
             mailbox_selected = status == "OK"
 
-            keyword = self.config.subscribe_keyword
-            status, messages = _search_unseen_subject(mail, keyword)
+            # SUBJECT matches substrings, so finish both searches before RFC822 marks mail seen.
+            message_ids: set[bytes] = set()
+            for keyword in (self.config.subscribe_keyword, self.config.unsubscribe_keyword):
+                status, messages = _search_unseen_subject(mail, keyword)
+                if status == "OK" and messages and messages[0]:
+                    message_ids.update(messages[0].split())
+            if not message_ids:
+                return
 
-            # Find both request types before RFC822 fetches mark overlapping matches as seen.
-            unsub_keyword = self.config.unsubscribe_keyword
-            unsub_status, unsub_messages = _search_unseen_subject(mail, unsub_keyword)
+            subscribe = self.config.subscribe_keyword.upper()
+            unsubscribe = self.config.unsubscribe_keyword.upper()
+            subscribers = storage_manager.load_subscribers()
+            for msg in _fetch_messages(mail, message_ids):
+                subject = str(msg.get("Subject") or "").strip().upper()
+                if subject not in (subscribe, unsubscribe):
+                    continue
 
-            if status == "OK" and messages[0]:
-                email_ids = messages[0].split()
-                subscribers = storage_manager.load_subscribers()
+                _, email_addr = parseaddr(msg.get("From") or "")
+                address = email_addr.lower()
+                if "@" not in address or "noreply" in address or "no-reply" in address:
+                    continue
 
-                for e_id in email_ids:
-                    _, msg_data = mail.fetch(e_id, "(RFC822)")
-                    for response_part in msg_data:
-                        if isinstance(response_part, tuple):
-                            msg = email.message_from_bytes(response_part[1], policy=default)
-
-                            subject = str(msg.get("Subject") or "").strip()
-                            if subject.upper() != keyword.upper():
-                                continue
-
-                            sender = msg.get("From")
-
-                            if sender:
-                                _, email_addr = parseaddr(sender)
-                                if email_addr and "@" in email_addr:
-                                    if (
-                                        "noreply" in email_addr.lower()
-                                        or "no-reply" in email_addr.lower()
-                                    ):
-                                        continue
-
-                                    if _find_subscriber(subscribers, email_addr) is None:
-                                        storage_manager.add_subscriber(email_addr)
-                                        subscribers = storage_manager.load_subscribers()
-                                        self._send_reply(
-                                            email_addr,
-                                            "Subscribed to Horizon",
-                                            "You have been successfully subscribed to Horizon daily summaries.",
-                                        )
-                                        logger.info(f"Added subscriber: {email_addr}")
-                                    else:
-                                        logger.info(f"Already subscribed: {email_addr}")
-
-            if unsub_status == "OK" and unsub_messages[0]:
-                email_ids = unsub_messages[0].split()
-                subscribers = storage_manager.load_subscribers()
-
-                for e_id in email_ids:
-                    _, msg_data = mail.fetch(e_id, "(RFC822)")
-                    for response_part in msg_data:
-                        if isinstance(response_part, tuple):
-                            msg = email.message_from_bytes(response_part[1], policy=default)
-
-                            subject = str(msg.get("Subject") or "").strip()
-                            if subject.upper() != unsub_keyword.upper():
-                                continue
-
-                            sender = msg.get("From")
-
-                            if sender:
-                                _, email_addr = parseaddr(sender)
-                                if email_addr and "@" in email_addr:
-                                    if (
-                                        "noreply" in email_addr.lower()
-                                        or "no-reply" in email_addr.lower()
-                                    ):
-                                        continue
-
-                                    stored_addr = _find_subscriber(subscribers, email_addr)
-                                    if stored_addr is not None:
-                                        storage_manager.remove_subscriber(stored_addr)
-                                        subscribers = storage_manager.load_subscribers()
-                                        self._send_reply(
-                                            email_addr,
-                                            "Unsubscribed from Horizon",
-                                            "You have been successfully unsubscribed from Horizon daily summaries.",
-                                        )
-                                        logger.info(f"Removed subscriber: {email_addr}")
-                                    else:
-                                        logger.info(f"Not subscribed: {email_addr}")
+                stored_addr = _find_subscriber(subscribers, email_addr)
+                if subject == subscribe:
+                    if stored_addr is not None:
+                        logger.info(f"Already subscribed: {email_addr}")
+                        continue
+                    storage_manager.add_subscriber(email_addr)
+                    subscribers = storage_manager.load_subscribers()
+                    self._send_reply(
+                        email_addr,
+                        "Subscribed to Horizon",
+                        "You have been successfully subscribed to Horizon daily summaries.",
+                    )
+                    logger.info(f"Added subscriber: {email_addr}")
+                else:
+                    if stored_addr is None:
+                        logger.info(f"Not subscribed: {email_addr}")
+                        continue
+                    storage_manager.remove_subscriber(stored_addr)
+                    subscribers = storage_manager.load_subscribers()
+                    self._send_reply(
+                        email_addr,
+                        "Unsubscribed from Horizon",
+                        "You have been successfully unsubscribed from Horizon daily summaries.",
+                    )
+                    logger.info(f"Removed subscriber: {email_addr}")
 
         except Exception as e:
             logger.error(f"Error checking subscriptions: {e}")
@@ -247,10 +222,12 @@ class EmailManager:
             raise
         return server
 
-    def send_daily_summary(self, summary_md: str, subject: str, subscribers: List[str]):
-        """Sends the daily summary to all subscribers."""
+    def send_daily_summary(
+        self, summary_md: str, subject: str, subscribers: List[str], language: str = "en"
+    ) -> int:
+        """Return the number of recipients whose messages SMTP accepted."""
         if not self.config.enabled or not subscribers:
-            return
+            return 0
 
         cleaned_summary = clean_app_summary_markdown(summary_md)
         safe_summary = _prepare_email_markdown(cleaned_summary)
@@ -259,6 +236,11 @@ class EmailManager:
             if markdown
             else f"<pre>{safe_summary}</pre>"
         )
+        # The footer below is English, so only the summary is laid out right to left.
+        if is_rtl(language):
+            html_content = (
+                f'<div class="rtl" dir="rtl" lang="{html.escape(language)}">{html_content}</div>'
+            )
 
         html_body = f"""
         <!DOCTYPE html>
@@ -271,6 +253,7 @@ class EmailManager:
                 code {{ background-color: #f4f4f4; padding: 2px 5px; border-radius: 3px; font-family: monospace; }}
                 pre {{ background-color: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }}
                 blockquote {{ border-left: 4px solid #ddd; padding-left: 15px; color: #777; }}
+                .rtl blockquote {{ border-left: 0; border-right: 4px solid #ddd; padding-left: 0; padding-right: 15px; }}
                 .footer {{ margin-top: 40px; font-size: 12px; color: #888; text-align: center; border-top: 1px solid #eee; padding-top: 20px; }}
             </style>
         </head>
@@ -284,6 +267,7 @@ class EmailManager:
         </html>
         """
 
+        sent = 0
         try:
             with self._open_smtp() as server:
                 server.login(
@@ -306,12 +290,14 @@ class EmailManager:
 
                     try:
                         server.send_message(msg)
+                        sent += 1
                         logger.info(f"Sent summary to {subscriber}")
                     except Exception as e:
                         logger.error(f"Failed to send to {subscriber}: {e}")
 
         except Exception as e:
             logger.error(f"SMTP Error: {e}")
+        return sent
 
     def _send_reply(self, to_email: str, subject: str, body: str):
         """Helper to send a simple reply."""

@@ -294,11 +294,22 @@ even when a search returns nothing. The model sees the combined evidence, labele
 by destination block. It must use each result only in that block. Horizon checks
 the citation IDs against the results for that block, not the truth of the prose.
 Invalid output gets one correction attempt without repeating the searches.
+Invalid search arguments also get one correction attempt, before any search runs.
 
 The profile and output contract stay in the system message. The article,
 comments and tool results form a shared user-message prefix, followed by the
 target language. This lets providers with automatic prefix caching reuse input
 across languages; cache hits and billing depend on the provider.
+
+### Web search timeouts
+
+`web_search` bounds each search with `HORIZON_WEB_SEARCH_TIMEOUT` (default `60`
+seconds), passing the timeout to `DDGS` and wrapping the call in
+`asyncio.wait_for` so a stalled lookup returns no results and lets enrichment
+continue. Because `asyncio.wait_for` cannot terminate a blocked worker thread,
+`asyncio.run()` may still wait for that thread at shutdown; enforcing a hard
+process limit relies on the shell's `timeout` command (configured via
+`HORIZON_RUN_TIMEOUT_SEC` in `scripts/daily-run.sh`, default `3600` seconds).
 
 ### Historical news search
 
@@ -326,9 +337,10 @@ Tool arguments:
 - Results exclude the current URL and collapse repeated links, including
   translations and fragment/trailing-slash variants. Earlier background,
   historical callbacks, comments, and reference lists are not indexed as evidence.
-- Tokenization uses Latin words and overlapping two-character Chinese tokens.
-  It can match Chinese phrases without an extra segmenter, but does not infer
-  synonyms or cross-language equivalence. No matching terms means no results.
+- Tokenization uses whole words, and overlapping two-character tokens for Chinese,
+  Japanese, and Korean. It can match phrases in these languages without an extra
+  segmenter, but does not infer word forms, synonyms, or cross-language
+  equivalence. No matching terms means no results.
 
 The built-in `tech-news` profile uses history in its existing `background` block.
 Its prompt requires a direct predecessor, follow-up, or concrete change, limits

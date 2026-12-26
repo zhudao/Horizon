@@ -8,13 +8,13 @@ from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
-from .._cli import add_data_dir_arguments, add_log_level_argument
-from ..logging_config import configure_logging
-
 from ..ai.summarizer import DailySummarizer
-from ..console_icons import IconStyle, get_icons
+from ..cli.arguments import add_data_dir_arguments, add_log_level_argument
+from ..cli.icons import IconStyle, get_icons
+from ..cli.logging import configure_logging
 from ..models import (
     ClassificationResult,
     ContentAnalysis,
@@ -23,6 +23,7 @@ from ..models import (
     ContentItem,
     ProcessingResult,
     SourceType,
+    WebhookConfig,
 )
 from ..storage.manager import ConfigError, StorageManager
 from .webhook import WebhookNotifier
@@ -112,6 +113,8 @@ def _preview_message(
     preview = notifier.build_preview(variables)
     console.print("\n[bold]── Variable Rendering Preview ──[/bold]")
     console.print(f"  [cyan]URL:[/cyan] {preview['url']}")
+    if upload := preview.get("wecom_attachment_upload"):
+        console.print(f"  [cyan]Attachment:[/cyan] {upload['filename']} → {upload['url']}")
     if preview["body"] is not None:
         rendered_body = preview["body"]
         if len(rendered_body) > 3000:
@@ -129,7 +132,7 @@ def _preview_message(
 
 
 async def _run_test(
-    webhook_config,
+    webhook_config: WebhookConfig,
     lang: str,
     dry_run: bool,
     delivery_override: str | None = None,
@@ -196,7 +199,7 @@ async def _run_test(
         return
 
     console.print(f"\n[bold]── Sending Test Notification (lang={lang}) ──[/bold]")
-    await notifier.send_daily_summary(
+    results = await notifier.send_daily_summary(
         summary=summary,
         important_items=items,
         all_items_count=len(items),
@@ -204,6 +207,8 @@ async def _run_test(
         lang=lang,
         summarizer=summarizer,
     )
+    if any(not result.sent for result in results):
+        sys.exit(1)
 
 
 def main() -> None:
@@ -246,7 +251,7 @@ def main() -> None:
             )
             sys.exit(1)
         except ConfigError as e:
-            console.print(f"[bold red]Error loading configuration: {e}[/bold red]")
+            console.print(f"[bold red]Error loading configuration: {escape(str(e))}[/bold red]")
             sys.exit(1)
 
         if not config.webhook or not config.webhook.enabled:

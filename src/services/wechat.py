@@ -14,15 +14,16 @@ from typing import Any, Optional
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 
 from .. import __version__
-from .._file_utils import _atomic_write_text
 from ..ai.localization import get_labels
 from ..ai.markdown_utils import clean_app_summary_markdown
-from ..console_icons import get_icons
+from ..cli.icons import get_icons
+from ..common.files import atomic_write_text
+from ..common.url_security import UnsafeURLError, safe_request
 from ..models import WeChatConfig
 from ..storage.manager import StorageManager
-from ..url_security import UnsafeURLError, safe_request
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ class WeChatSession:
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # The existing atomic writer creates its temporary file with mode 0600.
-        _atomic_write_text(path, json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n")
+        atomic_write_text(path, json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n")
 
     @property
     def ready(self) -> bool:
@@ -288,6 +289,7 @@ class WeChatDeliveryResult:
     status: WeChatDeliveryStatus
     detail: str | None = None
     chunks_sent: int = 0
+    language_filtered: bool = False
 
     @property
     def sent(self) -> bool:
@@ -386,12 +388,12 @@ class WeChatNotifier:
         else:
             return WeChatDeliveryResult(WeChatDeliveryStatus.SUCCESS, chunks_sent=sent)
         logger.error("WeChat delivery failed after %d messages: %s", sent, detail)
-        self.console.print(f"[red]WeChat delivery failed: {detail}[/red]")
+        self.console.print(f"[red]WeChat delivery failed: {escape(detail)}[/red]")
         return WeChatDeliveryResult(status, detail, sent)
 
     async def send_daily_summary(self, summary: str, lang: str) -> WeChatDeliveryResult:
         if self.config.languages and lang not in self.config.languages:
-            return WeChatDeliveryResult(WeChatDeliveryStatus.SKIPPED, "language filtered")
+            return WeChatDeliveryResult(WeChatDeliveryStatus.SKIPPED, "language filtered", language_filtered=True)
         self.console.print(f"{self.icons['wechat']} Sending {lang.upper()} WeChat notification...")
         result = await self.send_text(summary, lang)
         if result.sent:
