@@ -129,7 +129,7 @@ the other right-to-left tags `fa`, `he` and `ur`. Use the bare tag `ar`: a
 region tag such as `ar-SA` gets the right-to-left layout but English labels.
 
 Fixed interface text (headings, labels, dates, message titles) is built in for
-`en`, `zh`, `ru`, and `ar`. Other language tags still get AI-generated content in
+`en`, `zh`, `ru`, `ar`, and `fr`. Other language tags still get AI-generated content in
 that language, but the fixed interface text falls back to English.
 
 For eligible ChatGPT subscribers, [Sign in with ChatGPT](chatgpt.md) provides an
@@ -467,8 +467,8 @@ Source entries also accept `profile`:
 
 An unknown profile ID is an error. For nested sources, set the field on the
 item-producing entry, such as an RSS feed, Reddit subreddit or user, Telegram
-channel, or OpenBB watchlist. See [Source Routing](profiles.md#source-routing)
-for validation and fallback rules.
+channel, Bluesky user or keyword query, or OpenBB watchlist. See
+[Source Routing](profiles.md#source-routing) for validation and fallback rules.
 
 ### GitHub
 
@@ -489,11 +489,28 @@ for validation and fallback rules.
         "repo": "cpython",
         "enabled": true,
         "category": "oss"
+      },
+      {
+        "type": "trending",
+        "since": "weekly",
+        "language": "python",
+        "spoken_language": "zh",
+        "enabled": true,
+        "category": "github-trending",
+        "profile": "tech-news"
       }
     ]
   }
 }
 ```
+
+The `trending` type scrapes the [GitHub Trending](https://github.com/trending) page — GitHub has no public Trending API. All filter fields are optional:
+
+- `since` — chart period: `"daily"` (default), `"weekly"`, or `"monthly"`. It selects which Trending chart is read and is independent of the digest time window.
+- `language` — programming language filter (e.g. `"python"`), matching the language path on the Trending page.
+- `spoken_language` — spoken language, mapped to GitHub's `spoken_language_code` query parameter (e.g. `"zh"`). Omitting both language filters keeps the all-language behavior.
+
+Trending items are snapshots of the live chart: item ids are date-scoped (`github:trending:<YYYY-MM-DD>:<owner>/<repo>`), so a repository that trends on consecutive days re-enters the digest, and the same repository appearing on several configured charts is merged into a single item per digest.
 
 ### Hacker News
 
@@ -630,6 +647,58 @@ You can configure users, keywords, or both. Results are filtered to the current 
 For example, the configuration above starts three discovery runs: one for both users and one for each of the two keywords. Each run requests up to 100 tweets, for up to 300 before time filtering and deduplication. Adding keyword queries increases Apify usage; optional reply expansion starts additional runs.
 
 The scraper uses the `altimis/scweet` actor by default. You can override it with `actor_id` if needed.
+
+### Bluesky
+
+Bluesky scraping uses the unauthenticated ATProto AppView HTTP API, so no app password or session is required. Author feeds are fetched from `https://public.api.bsky.app` by default. Keyword search uses `https://api.bsky.app` by default because `public.api.bsky.app` rejects unauthenticated `searchPosts` requests. A custom `api_base` is used for both author feeds and searches. Author feeds and keyword searches are independent targets; duplicate posts are merged by AT URI within each profile route.
+
+```json
+{
+  "sources": {
+    "bluesky": {
+      "enabled": true,
+      "api_base": "https://public.api.bsky.app",
+      "users": [
+        {
+          "handle": "bsky.app",
+          "enabled": true,
+          "fetch_limit": 30,
+          "min_likes": 0,
+          "exclude_replies": true,
+          "exclude_reposts": true,
+          "profile": "tech-news"
+        }
+      ],
+      "keywords": [
+        {
+          "query": "open source LLM",
+          "enabled": true,
+          "fetch_limit": 30,
+          "min_likes": 0,
+          "lang": "en",
+          "sort": "latest",
+          "profile": "tech-news"
+        }
+      ]
+    }
+  }
+}
+```
+
+- `enabled` — enable or disable Bluesky fetching globally (default: `false`)
+- `api_base` — AppView origin for author feeds (default: `https://public.api.bsky.app`). Keyword search uses `https://api.bsky.app` when this is left at the default, because `public.api.bsky.app` rejects unauthenticated `searchPosts`. Any other value is used for both author feeds and searches.
+- `users` — public accounts to monitor
+- `handle` — Bluesky handle, with or without a leading `@`
+- `keywords` — public post search queries
+- `query` — search text passed to `app.bsky.feed.searchPosts`
+- `fetch_limit` — maximum posts to inspect per user or query per run (default: `30`)
+- `min_likes` — skip posts with fewer likes than this threshold (default: `0`)
+- `exclude_replies` / `exclude_reposts` — user-feed filters (defaults: `true`)
+- `lang` — optional language filter for keyword search
+- `sort` — keyword search order: `"latest"` (default) or `"top"`
+- `profile` — optional processing profile on the source, a user, or a query
+
+Results are limited to the current collection window. HTTP 429 responses wait for `Retry-After` (capped at 60 seconds) and retry once. A failing handle or query is reported without aborting the rest of the Bluesky fetch.
 
 ### OpenBB Financial News
 
@@ -910,10 +979,10 @@ Webhook notification is optional and disabled unless `webhook.enabled` is `true`
 ```
 
 - `enabled`: Turns webhook delivery on or off. The default is `false`.
-- `url_env`: Environment variable that contains the webhook URL. For example, set `HORIZON_WEBHOOK_URL=https://...` in `.env`.
+- `url_env`: Environment variable that contains the webhook URL. For example, set `HORIZON_WEBHOOK_URL=https://...` in `.env`. If it is missing or empty, Horizon prints a warning and skips the webhook.
 - `delivery`: Controls how messages are sent. Use `summary` for one full message, or `summary_and_items` for one overview message followed by one message per selected item.
 - `overview_position`: Controls where the overview is sent in `summary_and_items` mode. Use `first` for the traditional order, or `last` to send item details in reverse and keep the overview as the newest chat message.
-- `platform`: Optional webhook platform hint. Use `generic` by default, or `feishu` / `lark` to enable platform-specific card rendering, or `wecom` for WeCom (企业微信) group robot webhooks.
+- `platform`: Optional webhook platform hint. Use `generic` by default, or `feishu` / `lark` to enable platform-specific card rendering, or `wecom` for WeCom (企业微信) group robot webhooks. With `generic`, a JSON response with a `code` other than `0` or `200`, a non-zero `errcode`, or `"ok": false` counts as a failed delivery, even when the HTTP status is 200.
 - `layout`: Controls the message layout. Use `markdown` for templated Markdown delivery, or `collapsible` with `platform: "feishu"` / `"lark"` for a single Feishu Card JSON 2.0 message with each item in a collapsed panel.
 - `fallback_layout`: Reserved fallback layout for unsupported platform/layout combinations. The current safe fallback is `markdown`.
 - `languages`: Optional webhook-only language filter. Use `["zh"]` or `["en"]` to send only selected languages; use `null` or omit it to send all configured `ai.languages`.

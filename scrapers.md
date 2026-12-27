@@ -76,7 +76,7 @@ Uses the [GitHub REST API](https://api.github.com):
 
 Two source types are supported:
 
-- **`user_events`** — tracks push, create, release, public, and watch events for a user
+- **`user_events`** — tracks push, create, release, public, and watch events for a user within the configured collection window (up to the 300 recent events available from GitHub's Events API)
 - **`repo_releases`** — tracks new releases for a specific repository
 
 **Config** (`sources.github`, list of entries):
@@ -190,7 +190,7 @@ Subreddits and users are fetched sequentially. Comments are sorted by score, lim
 
 **File**: `src/scrapers/openbb.py`
 
-Uses the [OpenBB Platform](https://www.openbb.co/platform) Python SDK via `obb.news.company()` to fetch company news for one or more ticker watchlists.
+Uses the [OpenBB Platform](https://www.openbb.co/platform) Python SDK to fetch company news and optional filings for one or more ticker watchlists.
 
 The scraper imports `openbb` lazily. If the optional dependency is not installed, it reports a source failure. Other healthy sources can still produce a digest; the CLI fails when every attempted source fails.
 
@@ -199,6 +199,8 @@ The scraper imports `openbb` lazily. If the optional dependency is not installed
 ```json
 {
   "enabled": true,
+  "fetch_filings": false,
+  "filings_provider": "sec",
   "watchlists": [
     {
       "name": "megacaps",
@@ -215,13 +217,17 @@ The scraper imports `openbb` lazily. If the optional dependency is not installed
 - `watchlists` — each enabled watchlist triggers one `news.company()` call per run
 - `provider` — OpenBB provider name for that watchlist
 - `symbols` — tickers fetched together for the same provider
-- `fetch_limit` — maximum rows requested from the provider
+- `fetch_limit` — maximum news rows per watchlist and filing rows per symbol
+- `fetch_filings` — when enabled, also call `obb.equity.fundamental.filings()` once per distinct symbol in each enabled watchlist. Off by default.
+- `filings_provider` — provider for filing requests, independent of the news provider. Defaults to `sec`.
 - `category` — optional metadata tag stored on each item
 
 Behavior:
 
 - Wraps the synchronous OpenBB SDK in `asyncio.to_thread` so the event loop stays responsive
-- Deduplicates duplicate news across watchlists by article URL
+- Deduplicates news and filings by URL within each processing profile
+- Includes date-only filings when their UTC day overlaps the collection window. They can recur in adjacent runs with the same ID. Exact timestamps use the normal cutoff.
+- Includes the document description, reporting period end and item numbers when available, without downloading the full filing. A failed filing request leaves news and other symbols available.
 - Skips malformed rows, rows without URL/title/date, and items older than the current time window
 - Keeps fetching other watchlists if one provider call fails
 
@@ -281,3 +287,54 @@ When users are configured, a single profile run fetches their timelines together
 - `cookie_file_pattern` — glob matched inside `cookie_dir` for cookie files (default: `x_cookies_*.json`)
 
 **Extracted data**: tweet text in `content`, URL, author, publish time, likes, retweets, replies, views, category, and (optionally) typed reply comments in `comments`.
+
+## Bluesky
+
+**File**: `src/scrapers/bluesky.py`
+
+Uses the unauthenticated ATProto AppView HTTP API:
+
+- `GET {api_base}/xrpc/app.bsky.feed.getAuthorFeed` — public posts for a handle (`actor`, `limit`, `filter`). Default `api_base` is `https://public.api.bsky.app`.
+- `GET https://api.bsky.app/xrpc/app.bsky.feed.searchPosts` — public keyword search (`q`, `limit`, `sort`, optional `lang` and `since`) when `api_base` is the default. `public.api.bsky.app` rejects unauthenticated `searchPosts` (HTTP 403), so search is sent to `https://api.bsky.app` unless a custom `api_base` is configured, in which case that origin is used for both methods.
+
+Author feeds use `filter=posts_no_replies` when `exclude_replies` is true, otherwise `posts_with_replies`. Reposts in an author feed are dropped when `exclude_reposts` is true. Keyword searches pass `since` as an ATProto timestamp so the AppView can bound the result set; items are still filtered to the collection window locally.
+
+Users and keyword queries are fetched independently, so one failing handle or query does not fail the rest of the Bluesky source. Within each profile route, duplicate AT URIs keep the first configured match (users before keywords), regardless of response order. HTTP 429 responses wait for `Retry-After` (capped at 60 seconds) and retry once.
+
+**Config** (`sources.bluesky`):
+
+```json
+{
+  "enabled": true,
+  "api_base": "https://public.api.bsky.app",
+  "users": [
+    {
+      "handle": "bsky.app",
+      "fetch_limit": 30,
+      "min_likes": 0,
+      "exclude_replies": true,
+      "exclude_reposts": true
+    }
+  ],
+  "keywords": [
+    {
+      "query": "open source LLM",
+      "fetch_limit": 30,
+      "min_likes": 0,
+      "lang": "en",
+      "sort": "latest"
+    }
+  ]
+}
+```
+
+- `enabled` — Bluesky is off until this is `true` (default: `false`)
+- `api_base` — AppView origin for author feeds (default: `https://public.api.bsky.app`). Keyword search uses `https://api.bsky.app` at that default because `public.api.bsky.app` rejects unauthenticated `searchPosts`; a custom origin is used for both feeds and searches.
+- `users[].handle` — account handle; a leading `@` is stripped
+- `keywords[].query` — search text
+- `fetch_limit` — posts requested per user or query (default: `30`, AppView cap `100`)
+- `min_likes` — minimum like count
+- `exclude_replies` / `exclude_reposts` — author-feed filters (defaults: `true`)
+- `lang` / `sort` — keyword-search language and `"latest"` / `"top"` ordering
+
+**Extracted data**: canonical `https://bsky.app/profile/{handle}/post/{rkey}` URL, a concise title from the first line or sentence (or an external embed title), post text plus external embed title/description/URI and quoted post text in `content`, and metadata for `handle`, `display_name`, `likes`, `reposts`, `replies`, `external_url`, and `query` when the item came from keyword search.
