@@ -27,14 +27,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any, Iterable, List, Optional
 
 import httpx
 from pydantic import ValidationError
 
 from .base import BaseScraper, FetchResult
-from ..models import ContentItem, OpenBBConfig, OpenBBWatchlist, SourceType
+from ..models import ContentItem, OpenBBConfig, OpenBBWatchlist, SourceType, profile_route_key
 
 logger = logging.getLogger(__name__)
 
@@ -98,14 +98,17 @@ class OpenBBScraper(BaseScraper):
             if not watchlist.enabled or not watchlist.symbols:
                 continue
             await result.collect(watchlist.name, self._fetch_watchlist(watchlist, since_utc))
+            if self.openbb_config.fetch_filings:
+                # The filings endpoint takes one symbol. Keep failures independent
+                # so a missing ticker cannot discard news or another ticker's filings.
+                for symbol in self._parse_symbols(watchlist.symbols):
+                    await result.collect(
+                        f"{watchlist.name}/filings/{symbol}",
+                        self._fetch_filings(watchlist, symbol, since_utc),
+                    )
         unique = []
         for item in result.items:
-            # Match cross-source deduplication: distinct editorial routes must survive.
-            if isinstance(item.profile, list):
-                route: object = tuple(profile.strip() for profile in item.profile)
-            else:
-                route = (item.profile or "auto").strip() or "auto"
-            url_key = (str(item.url), route)
+            url_key = (str(item.url), profile_route_key(item.profile))
             if url_key not in seen_urls:
                 seen_urls.add(url_key)
                 unique.append(item)
@@ -132,6 +135,69 @@ class OpenBBScraper(BaseScraper):
             if item is not None:
                 items.append(item)
         return items
+
+    async def _fetch_filings(
+        self, watchlist: OpenBBWatchlist, symbol: str, since_utc: datetime
+    ) -> List[ContentItem]:
+        provider = self.openbb_config.filings_provider
+        response = await asyncio.to_thread(
+            self._obb.equity.fundamental.filings,
+            symbol=symbol,
+            provider=provider,
+            limit=watchlist.fetch_limit,
+        )
+        items = []
+        for row in getattr(response, "results", None) or []:
+            url = self._coerce_url(getattr(row, "report_url", None))
+            published = self._filing_time(getattr(row, "filing_date", None), since_utc)
+            if not url or published is None:
+                continue
+            form = getattr(row, "report_type", None) or "filing"
+            metadata = {"watchlist": watchlist.name, "provider": provider, "symbols": [symbol]}
+            if watchlist.category is not None:
+                metadata["category"] = watchlist.category
+            try:
+                items.append(ContentItem(
+                    id=self._generate_id("openbb", "filing", self._derive_native_id(url, published)),
+                    source_type=self.SOURCE_TYPE,
+                    title=f"{symbol} {form} ({published.date()})",
+                    url=url,
+                    content=self._filing_content(row),
+                    author=symbol,
+                    published_at=published,
+                    profile=watchlist.profile,
+                    metadata=metadata,
+                ))
+            except ValidationError as exc:
+                logger.warning("Skipping invalid OpenBB filing %s: %s", url, exc)
+        return items
+
+    @classmethod
+    def _filing_time(cls, filed: Any, since: datetime) -> Optional[datetime]:
+        """Keep overlapping filing days; midnight is for display and stable IDs only."""
+        if isinstance(filed, str):
+            try:
+                filed = date.fromisoformat(filed)
+            except ValueError:
+                pass  # May be a full timestamp.
+        if isinstance(filed, date) and not isinstance(filed, datetime):
+            if filed < since.date():
+                return None
+            return datetime.combine(filed, time.min, tzinfo=timezone.utc)
+        published = cls._coerce_datetime(filed)
+        return published if published and published > since else None
+
+    @staticmethod
+    def _filing_content(row: Any) -> Optional[str]:
+        parts = []
+        if description := getattr(row, "primary_doc_description", None):
+            parts.append(str(description))
+        # The fiscal period end is context, not the publication date.
+        if period := getattr(row, "report_date", None):
+            parts.append(f"Reporting period end: {period}")
+        if items := getattr(row, "items", None):
+            parts.append(f"Filing items: {items}")
+        return "\n".join(parts) or None
 
     def _raw_to_item(
         self,

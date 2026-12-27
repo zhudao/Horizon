@@ -4,7 +4,6 @@ import asyncio
 import calendar
 import io
 import logging
-import math
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -15,7 +14,8 @@ import feedparser
 import httpx
 from bs4 import BeautifulSoup
 
-from .base import BaseScraper, FetchResult
+from .base import BaseScraper, FetchResult, retry_after_seconds
+from .feed_text import feed_field
 from ..models import (
     Comment,
     ContentItem,
@@ -42,27 +42,6 @@ REDDIT_HEADERS = {
     "Referer": f"{REDDIT_BASE}/",
 }
 MAX_COMMENT_CONCURRENCY = 2
-
-
-def _retry_after_seconds(value: Optional[str], now: Optional[datetime] = None) -> int:
-    """Parse Retry-After delta-seconds or HTTP-date, defaulting to five seconds."""
-    if not value:
-        return 5
-    try:
-        return max(0, int(value))
-    except ValueError:
-        pass
-
-    try:
-        retry_at = parsedate_to_datetime(value)
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        current = now or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        return max(0, math.ceil((retry_at - current).total_seconds()))
-    except (TypeError, ValueError, OverflowError):
-        return 5
 
 
 class RedditBlockedError(Exception):
@@ -96,7 +75,7 @@ class RedditScraper(BaseScraper):
         self, cfg: RedditSubredditConfig, since: datetime
     ) -> List[ContentItem]:
         html_items = await self._fetch_subreddit_html(cfg, since)
-        if html_items:
+        if html_items is not None:
             return html_items
 
         logger.warning(
@@ -164,9 +143,9 @@ class RedditScraper(BaseScraper):
             entry_id = str(
                 entry.get("id") or entry.get("link") or entry.get("title", "")
             )
-            title = str(entry.get("title") or "Untitled")
+            title = feed_field(entry, "title") or "Untitled"
             link = str(entry.get("link") or f"{REDDIT_BASE}/r/{cfg.subreddit}/")
-            content = self._strip_html(str(entry.get("summary") or ""))
+            content = " ".join(feed_field(entry, "summary").split())
 
             post_id = self._rss_post_id(entry_id, link)
             comments: List[Comment] = []
@@ -223,7 +202,12 @@ class RedditScraper(BaseScraper):
 
     async def _fetch_subreddit_html(
         self, cfg: RedditSubredditConfig, since: datetime
-    ) -> List[ContentItem]:
+    ) -> Optional[List[ContentItem]]:
+        """Return None when old Reddit gave no posts, so the caller tries JSON.
+
+        An empty list means every post was filtered out. Falling back then would
+        reach RSS, which has no scores and cannot apply min_score.
+        """
         url = f"{OLD_REDDIT_BASE}/r/{cfg.subreddit}/{cfg.sort}/"
         params: dict[str, Any] = {"limit": min(cfg.fetch_limit, 100)}
         if cfg.sort in ("top", "controversial"):
@@ -244,11 +228,13 @@ class RedditScraper(BaseScraper):
             logger.warning(
                 "Reddit old HTML request failed for r/%s: %s", cfg.subreddit, e
             )
-            return []
+            return None
 
         posts = self._parse_old_reddit_posts(
             response.text, cfg.fetch_limit, cfg.subreddit
         )
+        if not posts:
+            return None
         return await self._process_posts(
             posts,
             since,
@@ -475,11 +461,6 @@ class RedditScraper(BaseScraper):
                     continue
         return None
 
-    @staticmethod
-    def _strip_html(value: str) -> str:
-        text = re.sub(r"<[^>]+>", " ", value)
-        return re.sub(r"\s+", " ", text).strip()
-
     async def _fetch_comments(self, subreddit: str, post_id: str) -> List[dict]:
         fetch_limit = self.reddit_config.fetch_comments
         html_comments = await self._fetch_comments_html(subreddit, post_id, fetch_limit)
@@ -531,6 +512,10 @@ class RedditScraper(BaseScraper):
         for comment_el in soup.select("div.comment[data-fullname]"):
             classes = comment_el.get("class") or []
             if isinstance(classes, list) and "deleted" in classes:
+                continue
+            # The first tagline is the comment's own; replies come after it.
+            tagline = comment_el.select_one("p.tagline")
+            if tagline and tagline.select_one(".moderator"):
                 continue
             body_el = comment_el.select_one("div.usertext-body div.md")
             if not body_el:
@@ -628,7 +613,7 @@ class RedditScraper(BaseScraper):
             url, params=params, headers=headers, follow_redirects=True,
         )
         if response.status_code == 429:
-            retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+            retry_after = retry_after_seconds(response.headers.get("Retry-After"))
             logger.warning("Reddit rate limited, retrying after %ds", retry_after)
             await asyncio.sleep(retry_after)
             response = await self.client.get(

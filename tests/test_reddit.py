@@ -13,7 +13,8 @@ from src.models import (
     RedditUserConfig,
     SourceType,
 )
-from src.scrapers.reddit import REDDIT_HEADERS, RedditScraper, _retry_after_seconds
+from src.scrapers.base import retry_after_seconds
+from src.scrapers.reddit import REDDIT_HEADERS, RedditScraper
 
 
 def _make_config(fetch_comments: int = 1, profile: str | None = None) -> RedditConfig:
@@ -93,15 +94,15 @@ def _listing_payload() -> dict:
     ],
 )
 def test_retry_after_delta_and_invalid_fallback(value, expected):
-    assert _retry_after_seconds(value) == expected
+    assert retry_after_seconds(value) == expected
 
 
 def test_retry_after_http_date_rounds_up_and_expired_date_is_zero():
     now = datetime(2026, 1, 5, 0, 0, 0, tzinfo=timezone.utc)
-    assert _retry_after_seconds(
+    assert retry_after_seconds(
         format_datetime(now + timedelta(seconds=1), usegmt=True), now
     ) == 1
-    assert _retry_after_seconds(
+    assert retry_after_seconds(
         format_datetime(now - timedelta(seconds=1), usegmt=True), now
     ) == 0
 
@@ -176,6 +177,32 @@ def _old_comments_html() -> str:
     """
 
 
+def test_old_reddit_comments_skip_moderator_comments_but_not_their_neighbours():
+    def comment(author, score, tagline, replies=""):
+        return f"""
+        <div class="thing comment" data-fullname="t1_{author}" data-author="{author}" data-score="{score}">
+          <div class="entry"><p class="tagline">{tagline}</p>
+            <div class="usertext-body"><div class="md">comment by {author}</div></div></div>
+          <div class="child">{replies}</div>
+        </div>"""
+
+    moderator = (
+        '<a class="author moderator">AutoModerator</a>'
+        '<span class="userattrs">[<a class="moderator">M</a>]</span>'
+    )
+    page = comment("AutoModerator", 100, moderator) + comment(
+        "alice", 20, '<a class="author">alice</a>', replies=comment("mod", 5, moderator)
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=page))
+    client = httpx.AsyncClient(transport=transport)
+    scraper = RedditScraper(_make_config(fetch_comments=3), client)
+
+    comments = asyncio.run(scraper._fetch_comments_html("LocalLLaMA", "p1", 3))
+    asyncio.run(client.aclose())
+
+    assert [c["author"] for c in comments] == ["alice"]
+
+
 def test_reddit_fetch_uses_browser_like_headers():
     requests = []
 
@@ -246,6 +273,28 @@ def test_reddit_listing_uses_old_reddit_first():
     assert items[0].metadata["score"] == 42
     assert items[0].metadata["num_comments"] == 7
     assert items[0].profile == "subreddit-profile"
+
+
+def test_reddit_listing_filtered_by_min_score_does_not_fall_back():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "old.reddit.com":
+            return httpx.Response(200, text=_old_listing_html())
+        raise AssertionError(f"unexpected url: {request.url}")
+
+    config = _make_config(fetch_comments=0)
+    config.subreddits[0].min_score = 100  # the listed post has 42 points
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    scraper = RedditScraper(config, client)
+
+    result = asyncio.run(scraper.fetch(datetime.now(timezone.utc) - timedelta(hours=1)))
+    asyncio.run(client.aclose())
+
+    assert [request.url.host for request in requests] == ["old.reddit.com"]
+    assert result.items == []
+    assert result.failures == {}
 
 
 def test_reddit_listing_old_failure_falls_back_to_json_then_rss():
@@ -596,6 +645,31 @@ def test_rss_fallback_passes_time_filter(sort, expected):
     asyncio.run(run())
 
     assert requests[0].url.params.get("t") == expected
+
+
+@pytest.mark.parametrize("kind, body, expected", [
+    (
+        "html",
+        "&lt;div&gt;I&amp;#39;m on R&amp;amp;D: &amp;quot;a &amp;lt;b&amp;gt; c&amp;quot;"
+        "&lt;/div&gt; &amp;#32; submitted by &amp;#32; /u/alice",
+        'I\'m on R&D: "a <b> c" submitted by /u/alice',
+    ),
+    ("text", "Literal &lt;b&gt; &amp;amp;", "Literal <b> &amp;"),
+])
+def test_rss_fallback_decodes_only_html(kind, body, expected):
+    feed = _RSS_FEED.replace('type="html"', f'type="{kind}"').replace("RSS body", body)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=feed))) as client:
+            config = _make_config(fetch_comments=0)
+            scraper = RedditScraper(config, client)
+            return await scraper._fetch_subreddit_rss(
+                config.subreddits[0], datetime(2029, 12, 31, tzinfo=timezone.utc)
+            )
+
+    items = asyncio.run(run())
+
+    assert items[0].content == expected
 
 
 def test_old_reddit_crosspost_relative_url_keeps_the_listing():

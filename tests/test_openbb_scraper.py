@@ -14,7 +14,7 @@ verify that:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -342,3 +342,78 @@ def test_fetch_skips_invalid_row_without_losing_valid_news(
         assert result.items[0].title == valid.title
     finally:
         asyncio.run(scraper.client.aclose())
+
+
+def _filing(**overrides):
+    return SimpleNamespace(**{
+        "filing_date": date(2026, 8, 5),
+        "report_type": "10-Q",
+        "report_url": "https://example.com/q2",
+        **overrides,
+    })
+
+
+def _fetch(obb, **settings):
+    scraper = _make_scraper(_cfg(**settings), obb)
+    try:
+        return asyncio.run(scraper.fetch(datetime(2026, 8, 4, 12, tzinfo=timezone.utc)))
+    finally:
+        asyncio.run(scraper.client.aclose())
+
+
+def test_filings_are_opt_in():
+    obb = MagicMock()
+    obb.news.company.return_value.results = []
+    result = _fetch(obb)
+    assert result.status == "empty"
+    obb.equity.fundamental.filings.assert_not_called()
+
+
+def test_filings_keep_watchlist_route_and_use_filing_date():
+    obb = MagicMock()
+    obb.news.company.return_value.results = []
+    filings = obb.equity.fundamental.filings
+    filings.return_value.results = [
+        _filing(report_url="not a URL"),
+        _filing(filing_date=date(2026, 8, 3), report_url="https://example.com/old"),
+        _filing(filing_date="2026-08-04T00:00:00Z", report_url="https://example.com/early"),
+        _filing(filing_date=date(2026, 8, 4), report_date=date(2026, 6, 30),
+                primary_doc_description="Quarterly report"),
+    ]
+    result = _fetch(obb, fetch_filings=True)
+    assert result.status == "success"
+    assert [call.kwargs["symbol"] for call in filings.call_args_list] == ["AAPL", "NVDA"]
+    assert all(call.kwargs["provider"] == "sec" for call in filings.call_args_list)
+    item, = result.items  # Same URL and route from both symbols.
+    assert item.published_at == datetime(2026, 8, 4, tzinfo=timezone.utc)
+    assert item.content == "Quarterly report\nReporting period end: 2026-06-30"
+    assert "10-Q" in item.title and "AAPL" in item.title
+    assert item.metadata["symbols"] == ["AAPL"]
+    assert item.metadata["provider"] == "sec"
+    assert item.profile == "openbb-profile"
+
+
+def test_filings_failure_preserves_news_and_other_symbols():
+    obb = MagicMock()
+    obb.news.company.return_value.results = [_news_row(date="2026-08-05")]
+    filings = obb.equity.fundamental.filings
+    filings.side_effect = [RuntimeError("filings unavailable"), SimpleNamespace(results=[_filing()])]
+    result = _fetch(obb, fetch_filings=True, filings_provider="fmp")
+    assert result.status == "partial_failure"
+    assert "AAPL" in next(iter(result.failures))
+    assert len(result.items) == 2
+    assert result.items[1].metadata["symbols"] == ["NVDA"]
+    assert filings.call_args.kwargs["provider"] == "fmp"
+
+
+def test_news_failure_preserves_filings():
+    obb = MagicMock()
+    obb.news.company.side_effect = RuntimeError("news unavailable")
+    obb.equity.fundamental.filings.return_value.results = [
+        _filing(filing_date="2026-08-04", report_type="8-K", items="2.02,9.01")
+    ]
+    result = _fetch(obb, fetch_filings=True)
+    assert result.status == "partial_failure"
+    assert "megacaps" in result.failures
+    item, = result.items
+    assert item.content == "Filing items: 2.02,9.01"

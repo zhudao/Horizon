@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from pydantic import ValidationError
+from rich.console import Console
 
+from src.common.url_security import UnsafeURLError
 from src.models import (
     ClassificationResult,
     ContentAnalysis,
@@ -679,7 +681,7 @@ class TestWebhookNotifier:
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
 
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
+            _run_async(notifier.notify({"date": "2026-04-24"}))
             call_kwargs = mock_client.post.call_args[1]
             assert call_kwargs["headers"]["X-Auth"] == "token123"
             assert call_kwargs["headers"]["X-Secret"] == "abc"
@@ -1442,7 +1444,6 @@ class TestURLValidation:
             ("not-a-url", "http or https"),
             ("://", "http or https"),
             ("http://example.com:abc", "structurally invalid"),
-            ("", "empty"),
         ],
     )
     def test_rejects_invalid_url(self, monkeypatch, url, message):
@@ -1455,6 +1456,17 @@ class TestURLValidation:
     def test_missing_url(self, monkeypatch, url_env):
         monkeypatch.delenv(_TEST_URL_ENV, raising=False)
         assert WebhookNotifier(WebhookConfig(enabled=True, url_env=url_env)).url is None
+
+    @pytest.mark.parametrize("url", ["", " "])
+    def test_empty_url_is_skipped(self, monkeypatch, url):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
+        console = MagicMock()
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
+        assert notifier.url is None
+        assert "not set or empty" in str(console.print.call_args)
+        result = _run_async(notifier.notify({}))
+        assert result.status == WebhookDeliveryStatus.SKIPPED
+        assert "not set or empty" in result.detail
 
 
 # ── HTTP status code handling ──
@@ -1476,7 +1488,9 @@ def notify(monkeypatch):
 
 
 class TestHTTPStatusHandling:
-    @pytest.mark.parametrize("body", ['{"code":0,"msg":"ok"}', "OK", '[{"id": 123}]', '"accepted"', "null"])
+    @pytest.mark.parametrize("body", [
+        '{"code":0,"msg":"ok"}', '{"code":200,"message":"success"}', "OK", '[{"id": 123}]', '"accepted"', "null",
+    ])
     def test_2xx_success(self, notify, body):
         mime = "text/plain" if body == "OK" else "application/json"
         result, printed = notify(httpx.Response(200, text=body, headers={"Content-Type": mime}))
@@ -1487,6 +1501,7 @@ class TestHTTPStatusHandling:
 
     @pytest.mark.parametrize("body,platform,detail", [
         ({"code": 19001, "msg": "invalid token"}, "Feishu/Lark", "19001"),
+        ({"code": 400, "message": "device key is empty"}, "Feishu/Lark", "400"),
         ({"errcode": 400, "errmsg": "invalid token"}, "DingTalk", "errcode=400"),
         ({"ok": False, "error": "invalid_token"}, "Slack/Discord", "invalid_token"),
     ])
@@ -1494,7 +1509,26 @@ class TestHTTPStatusHandling:
         result, printed = notify(httpx.Response(200, json=body))
         assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
         assert not result.sent and result.status_code == 200
-        assert platform in printed and detail in printed and "[yellow]" in printed
+        assert platform in printed and detail in printed and "style='yellow'" in printed
+
+    @pytest.mark.parametrize("outcome", [
+        httpx.Response(200, json={"code": 19001, "msg": "bad [/card] tag"}),
+        httpx.Response(600, text="bad [/card] tag"),
+        UnsafeURLError("bad [/card] tag"),
+        httpx.ConnectError("bad [/card] tag"),
+        httpx.ReadTimeout("bad [/card] tag"),
+        RuntimeError("bad [/card] tag"),
+    ])
+    def test_brackets_in_errors_are_printed_as_text(self, monkeypatch, outcome):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        console = Console(record=True, width=200)
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
+
+        with patch("src.services.webhook.safe_request", AsyncMock(side_effect=[outcome])):
+            result = _run_async(notifier.notify({"date": "2026-04-24"}))
+
+        assert not result.sent
+        assert "bad [/card] tag" in " ".join(console.export_text().split())
 
     def test_2xx_long_platform_error_is_parsed_before_truncation(self, notify, caplog):
         response = httpx.Response(200, json={"msg": "x" * 600 + "message-tail", "code": 19001})
@@ -1700,7 +1734,9 @@ class TestWeComWebhook:
         assert body["template_card"]["horizontal_content_list"][-1]["media_id"] == "MEDIA-1"
         assert body == json.loads(preview["body"].replace("<uploaded media_id>", "MEDIA-1"))
 
-    @pytest.mark.parametrize("reply", [{"errcode": 93000}, {"errcode": 0}, []])
+    @pytest.mark.parametrize("reply", [
+        {"errcode": 93000}, {"errcode": 40058, "errmsg": "bad [/media]"}, {"errcode": 0}, [],
+    ])
     def test_bad_upload_response_stops_before_card(self, monkeypatch, reply):
         notifier = self._notifier(monkeypatch)
         request = AsyncMock(return_value=httpx.Response(200, json=reply))

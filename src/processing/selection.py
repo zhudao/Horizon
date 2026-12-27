@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 from rich.console import Console
 
@@ -154,7 +155,7 @@ class DigestSelector:
             raise
         except Exception as exc:
             if log:
-                self.console.print(f"[yellow]  dedup: AI call failed ({exc}), skipping[/yellow]")
+                self.console.print(f"  dedup: AI call failed ({exc}), skipping", style="yellow", markup=False)
             return items
 
         if result is None:
@@ -180,9 +181,8 @@ class DigestSelector:
         self, items: list[ContentItem], *, presorted: bool = False, log: bool = True
     ) -> BalancedDigestResult:
         digest = self.config.digest
-        result = filtering.apply_balanced_digest(
-            items, digest, presorted=presorted, warn=self.console.print if log else None
-        )
+        warn = partial(self.console.print, style="yellow", markup=False) if log else None
+        result = filtering.apply_balanced_digest(items, digest, presorted=presorted, warn=warn)
         if not log or not result.enabled:
             return result
 
@@ -195,6 +195,6 @@ class DigestSelector:
                 continue
             group = digest.category_groups.get(key)
             label = group.name if group and group.name else key
-            self.console.print(f"      {self.icons['detail']} {label}: {count}/{limit or 'unlimited'}")
+            self.console.print(f"      {self.icons['detail']} {label}: {count}/{limit or 'unlimited'}", markup=False)
         self.console.print("")
         return result

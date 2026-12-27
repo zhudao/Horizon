@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from rich.console import Console
 
 from src.cli.icons import get_icons
 from src.models import Comment, SourceType, TwitterConfig
@@ -545,6 +546,24 @@ def test_reply_expansion_caps_attempts_and_returns_only_changed_tweets(monkeypat
     assert [len(item.comments) for item in tweets] == [0, 1, 1, 0]
 
 
+def test_reply_expansion_prints_brackets_as_text(monkeypatch):
+    config = _make_config(fetch_reply_text=True)
+    since = datetime.now(timezone.utc) - timedelta(hours=1)
+    tweets = [TwitterScraper(config, None)._parse_item(_tweet(str(i)), since) for i in range(2)]
+    tweets[0].title = "@dev: use the [/health] endpoint"
+    reply = Comment(text="reply", author="reader", source_type=SourceType.TWITTER)
+    fetch = AsyncMock(side_effect=[[reply], RuntimeError("bad [/reply]")])
+    monkeypatch.setattr(TwitterScraper, "fetch_replies_for_item", fetch)
+    console = Console(record=True, width=200)
+
+    changed = asyncio.run(expand_twitter_discussions(tweets, config, icons=get_icons(), log=console.print))
+
+    assert changed == [tweets[0]]
+    output = console.export_text()
+    assert "replies added to: @dev: use the [/health] endpoint" in output
+    assert "bad [/reply]" in output
+
+
 @pytest.mark.parametrize("options", [{"enabled": False}, {"fetch_reply_text": False}, {"mode": "playwright"}])
 def test_reply_expansion_skips_unavailable_modes(monkeypatch, options):
     config = _make_config(**{"fetch_reply_text": True, **options})
@@ -784,6 +803,15 @@ def test_playwright_does_not_attribute_nested_quoted_tweets_to_timeline_owner(mo
     ))
     assert [item["tweet_id"] for item in items] == ["original"]
     assert items[0]["text"] == "Timeline owner comments on a quote"
+
+
+def test_post_link_uses_the_numeric_id():
+    item = TwitterScraper(_make_config(), None)._parse_item(
+        _reply_row("1996300676012376299", handle="alice"),
+        datetime.now(timezone.utc) - timedelta(days=1),
+    )
+
+    assert str(item.url) == "https://twitter.com/alice/status/1996300676012376299"
 
 
 def test_self_replies_use_account_handle_not_display_name():

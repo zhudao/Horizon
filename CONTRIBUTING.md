@@ -11,6 +11,18 @@ You can contribute in more than one way:
 - Contribute reusable processing profiles for new content domains
 - Share valuable news sources with the community through the website
 
+## Reporting bugs
+
+Describe the workflow, what went wrong for the user, and how you found the
+problem. Include the smallest steps or input that reproduce it. A production
+incident isn't required: if you use a mock, explain how the input can arise
+in supported use, for example by linking to an upstream API contract.
+
+AI-assisted reports are welcome. Please verify the behavior yourself and
+distinguish what you observed from what you inferred. We may close reports
+as **not planned** if they only demonstrate a hypothetical state with no
+clear impact on users. New evidence is welcome on the original issue.
+
 ## Code Contributions
 
 If you want to contribute code or docs:
@@ -21,6 +33,22 @@ If you want to contribute code or docs:
 4. Open a pull request with a clear description
 
 Please keep pull requests focused and easy to review.
+
+### README translations
+
+The [English README](README.md) is the source of truth. Community translations
+may lag behind it. Feature PRs only need to update the English version.
+
+To add a language:
+
+1. Create `docs/i18n/README.<language-code>.md` (for example, `README.fr.md`).
+   Use `../` for other files in `docs/` and `../../` for repository-root links.
+2. Update the language row in the English README and [all translations](docs/i18n/).
+   Use each language's native name and bold the current language.
+3. Keep the `<!-- whats-new:start -->` and `<!-- whats-new:end -->` markers
+   intact. Release automation discovers these files and adds major and minor
+   release headlines automatically. You can translate the headlines without
+   changing their version tags or links.
 
 ### Where to put code
 

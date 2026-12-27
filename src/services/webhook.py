@@ -245,16 +245,12 @@ class WebhookNotifier:
     def _validate_url(self, url: str) -> str:
         """Validate webhook URL has a valid scheme (http/https) and hostname.
         Raises:
-            ValueError: If the URL is empty, has wrong scheme, no hostname,
+            ValueError: If the URL has wrong scheme, no hostname,
                         or is structurally invalid
         """
         url = url.strip()
         # Remove shell escape artifacts: \? \= \& \% before query chars
         url = re.sub(r"\\([?=&%])", r"\1", url)
-        if not url:
-            raise ValueError(
-                f"Webhook URL is empty (env var '{self.config.url_env}' is set but empty)"
-            )
         try:
             validate_http_url(url)
             httpx.URL(url)
@@ -280,20 +276,20 @@ class WebhookNotifier:
             )
             return
 
-        raw_url = os.getenv(self.config.url_env)
-        if raw_url is None:
-            # env var name configured, but the env var itself doesn't exist
+        raw_url = os.getenv(self.config.url_env, "")
+        if not raw_url.strip():
+            # env var name configured, but the env var itself doesn't exist or is empty
             logger.warning(
-                "Webhook enabled but env var '%s' is not set, skipping notification.",
+                "Webhook enabled but env var '%s' is not set or empty, skipping notification.",
                 self.config.url_env,
             )
             self.console.print(
-                f"[yellow]Webhook enabled but env var '{self.config.url_env}' is not set "
-                f"in your environment. Skipping notification.[/yellow]"
+                f"Webhook enabled but env var '{self.config.url_env}' is not set or empty "
+                "in your environment. Skipping notification.", style="yellow", markup=False,
             )
             return
 
-        # env var exists — validate the URL value (strip + scheme + hostname + httpx check)
+        # env var has a value — validate the URL value (strip + scheme + hostname + httpx check)
         self.url = self._validate_url(raw_url)
 
     def _render_request_components(
@@ -481,16 +477,16 @@ class WebhookNotifier:
 
         if not self.url:
             logger.warning(
-                "Webhook enabled but URL is empty (env var %s not set), skipping notification.",
+                "Webhook enabled but URL is empty (env var %s not set or empty), skipping notification.",
                 self.config.url_env,
             )
             self.console.print(
-                f"[yellow]Webhook enabled but URL is empty — "
-                f"env var '{self.config.url_env}' is not set. Skipping notification.[/yellow]"
+                "Webhook enabled but URL is empty — "
+                f"env var '{self.config.url_env}' is not set or empty. Skipping notification.", style="yellow", markup=False,
             )
             return WebhookDeliveryResult(
                 WebhookDeliveryStatus.SKIPPED,
-                detail=f"Webhook URL environment variable '{self.config.url_env}' is not set.",
+                detail=f"Webhook URL environment variable '{self.config.url_env}' is not set or empty.",
             )
 
         request_url, body_content, headers = self._render_request_components(variables)
@@ -523,7 +519,7 @@ class WebhookNotifier:
                     if not media_id:
                         detail = self._check_body_error_code(upload.text) or "WeCom upload returned no media_id."
                         detail = detail[:_MAX_RESPONSE_DETAIL_CHARS]
-                        self.console.print(f"[yellow]{detail}[/yellow]")
+                        self.console.print(detail, style="yellow", markup=False)
                         return WebhookDeliveryResult(
                             WebhookDeliveryStatus.PLATFORM_FAILURE, status_code=upload.status_code, detail=detail,
                         )
@@ -545,7 +541,7 @@ class WebhookNotifier:
 
         except (httpx.InvalidURL, UnsafeURLError) as e:
             self.console.print(
-                f"[red]Webhook URL is invalid: {e}[/red]"
+                f"Webhook URL is invalid: {e}", style="red", markup=False
             )
             logger.error("Webhook URL invalid: %s, env var: %s", e, self.config.url_env)
             return WebhookDeliveryResult(
@@ -555,7 +551,7 @@ class WebhookNotifier:
             )
         except httpx.ConnectError as e:
             self.console.print(
-                f"[red]Webhook connection failed: {e}[/red]"
+                f"Webhook connection failed: {e}", style="red", markup=False
             )
             logger.error("Webhook connection failed: URL=%s, error=%s", safe_url, e)
             return WebhookDeliveryResult(
@@ -565,7 +561,7 @@ class WebhookNotifier:
             )
         except httpx.TimeoutException as e:
             self.console.print(
-                f"[red]Webhook request timed out: {e}[/red]"
+                f"Webhook request timed out: {e}", style="red", markup=False
             )
             logger.error("Webhook timeout: URL=%s, error=%s", safe_url, e)
             return WebhookDeliveryResult(
@@ -575,7 +571,7 @@ class WebhookNotifier:
             )
         except Exception as e:
             self.console.print(
-                f"[red]Webhook call failed unexpectedly: {type(e).__name__}: {e}[/red]"
+                f"Webhook call failed unexpectedly: {type(e).__name__}: {e}", style="red", markup=False
             )
             logger.error("Webhook unexpected error: URL=%s, type=%s, error=%s", safe_url, type(e).__name__, e)
             return WebhookDeliveryResult(
@@ -592,7 +588,8 @@ class WebhookNotifier:
 
         Checked patterns:
         - WeCom: {"errcode": non-zero, "errmsg": "..."}
-        - Feishu/Lark: {"code": non-zero, "msg": "..."} or {"StatusCode": non-zero}
+        - Feishu/Lark: {"code": non-zero, "msg": "..."} or {"StatusCode": non-zero};
+          code 200 is a success for generic webhooks
         - DingTalk: {"errcode": non-zero, "errmsg": "..."}
         - Slack/Discord: {"ok": false}
         """
@@ -608,7 +605,9 @@ class WebhookNotifier:
 
         if platform in ("feishu", "lark") or check_all:
             code = data.get("code") or data.get("StatusCode")
-            if code is not None and code != 0:
+            # Services outside Feishu, such as Bark, answer {"code": 200} on success.
+            accepted = (None, 0, 200) if check_all else (None, 0)
+            if code not in accepted:
                 msg = data.get("msg") or data.get("StatusMessage") or ""
                 return f"Feishu/Lark error (code={code}): {msg}"
 
@@ -652,7 +651,7 @@ class WebhookNotifier:
                     safe_url, status, error_hint,
                 )
                 self.console.print(
-                    f"[yellow]Webhook response failed (status={status}): {error_hint}[/yellow]"
+                    f"Webhook response failed (status={status}): {error_hint}", style="yellow", markup=False
                 )
                 return WebhookDeliveryResult(
                     WebhookDeliveryStatus.PLATFORM_FAILURE,
@@ -697,7 +696,7 @@ class WebhookNotifier:
             )
         else:
             self.console.print(
-                f"[red]Webhook unexpected status={status}: {body}[/red]"
+                f"Webhook unexpected status={status}: {body}", style="red", markup=False
             )
             logger.error("Webhook unexpected status: URL=%s, status=%d", safe_url, status)
 
@@ -737,12 +736,12 @@ class WebhookNotifier:
         if not messages:
             self.console.print(
                 f"{self.icons['webhook_skip']} Skipping {lang.upper()} webhook notification "
-                f"(filtered by webhook.languages)"
+                "(filtered by webhook.languages)", markup=False,
             )
             return []
 
         self.console.print(
-            f"{self.icons['webhook']} Sending {lang.upper()} webhook notification..."
+            f"{self.icons['webhook']} Sending {lang.upper()} webhook notification...", markup=False,
         )
         return [await self.notify(message) for message in messages]
 

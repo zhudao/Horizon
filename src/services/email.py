@@ -122,7 +122,8 @@ class EmailManager:
                 f"Environment variable {self.config.password_env} not set. Email features may fail."
             )
             self.console.print(
-                f"[yellow]Warning: Environment variable {self.config.password_env} not set. Email features may fail.[/yellow]"
+                f"Warning: Environment variable {self.config.password_env} not set. Email features may fail.",
+                style="yellow", markup=False,
             )
 
     def check_subscriptions(self, storage_manager):
@@ -242,6 +243,13 @@ class EmailManager:
                 f'<div class="rtl" dir="rtl" lang="{html.escape(language)}">{html_content}</div>'
             )
 
+        # Horizon matches the whole subject and skips "Re:", so a reply would not work.
+        unsubscribe = (
+            f'<p>To unsubscribe, send a new email to {self.config.email_address} '
+            f'with the subject "{self.config.unsubscribe_keyword}"</p>'
+            if self.config.imap_enabled
+            else ""
+        )
         html_body = f"""
         <!DOCTYPE html>
         <html>
@@ -261,7 +269,7 @@ class EmailManager:
             {html_content}
             <div class="footer">
                 <p>Sent by {self.config.sender_name}</p>
-                <p>To unsubscribe, please reply with "{self.config.unsubscribe_keyword}"</p>
+                {unsubscribe}
             </div>
         </body>
         </html>
