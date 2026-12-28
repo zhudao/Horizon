@@ -615,7 +615,7 @@ class HorizonPipelineService:
     ) -> dict[str, Any]:
         if stage == "enriched":
             items = localized_items(items, language)
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        date_str = self._run_date(run_id)
         summary = await summarizer.generate_summary(
             items,
             date_str,
@@ -626,16 +626,17 @@ class HorizonPipelineService:
         run_summary_path = self.run_store.save_summary(run_id, language, summary)
         published_path = None
         if storage is not None:
-            published_path = storage.save_daily_summary(date_str, summary, language=language)
+            published_path = str(
+                Path(storage.save_daily_summary(date_str, summary, language=language)).resolve()
+            )
 
         summary_meta = {
             "summary_stage": stage,
             "summary_language": language,
             "summary_generated_at": datetime.now(timezone.utc).isoformat(),
             "summary_artifact": str(run_summary_path.resolve()),
+            "summary_published_path": published_path,
         }
-        if published_path:
-            summary_meta["summary_published_path"] = str(Path(published_path).resolve())
         meta = self.run_store.update_meta(run_id, summary_meta)
 
         return {
@@ -645,7 +646,7 @@ class HorizonPipelineService:
             "total_fetched": total_fetched,
             "items_used": len(items),
             "summary_path": str(run_summary_path.resolve()),
-            "published_path": str(Path(published_path).resolve()) if published_path else None,
+            "published_path": published_path,
             "preview": summary[:1200],
             "meta": meta,
         }
@@ -774,6 +775,13 @@ class HorizonPipelineService:
             console=self.console,
             base_dir=ctx.horizon_path,
         )
+
+    def _run_date(self, run_id: str) -> str:
+        try:
+            created = datetime.fromisoformat(self.run_store.load_meta(run_id)["created_at"])
+        except (KeyError, TypeError, ValueError):
+            created = datetime.now(timezone.utc)
+        return created.date().isoformat()
 
     def _total_fetched(self, run_id: str, fallback: int) -> int:
         meta = self.run_store.load_meta(run_id)

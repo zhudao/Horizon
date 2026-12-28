@@ -79,6 +79,7 @@
 ## 新着情報
 
 <!-- whats-new:start -->
+- **[v2.1.0: Bluesky と GitHub Trending を情報源に追加、WeCom への配信に対応](https://github.com/Thysrael/Horizon/releases/tag/v2.1.0)**
 - **[v2.0.0: Custom Profiles](https://github.com/Thysrael/Horizon/releases/tag/v2.0.0)**
 <!-- whats-new:end -->
 
@@ -263,7 +264,7 @@ cp data/config.example.json data/config.json  # 情報源をカスタマイズ
 }
 ```
 
-- `api_key_env`にはシークレット自体ではなく**環境変数名**を指定し、実際のキーは`.env`に記述します（例: `OPENAI_API_KEY=sk-your-key`、Geminiの場合は`"provider": "gemini"`、`"model": "gemini-2.0-flash"`、`"api_key_env": "GOOGLE_API_KEY"`）。
+- `api_key_env`にはシークレット自体ではなく**環境変数名**を指定し、実際のキーは`.env`に記述します（例: `OPENAI_API_KEY=sk-your-key`、Geminiの場合は`"provider": "gemini"`、`"model": "gemini-3.6-flash"`、`"api_key_env": "GOOGLE_API_KEY"`）。
 - `data/config.json`内の任意の文字列は`${VAR_NAME}`で環境変数を参照できます（`ai.base_url`、非公開RSS URL、webhookエンドポイント、カスタムヘッダー等に便利）。
 - 情報源で`"profile"`を明示するとそのプロファイルを直接使用し、省略または`"auto"`で全プロファイルから自動選択、`["tech-news", "finance-news"]`のような配列で候補を絞れます。
 
@@ -324,12 +325,24 @@ Horizonは余暇に運営されているオープンソースプロジェクト�
 
 Horizonのユーザー・開発者向けQQグループで、情報源やプロファイル、導入のヒントを共有しましょう。
 
-<p align="center">
-  <img src="../assets/qq-group.png" alt="Horizon QQグループ 1106121909 の参加用QRコード" width="240" height="240" />
-  <br />
-  <strong>QQグループ番号：1106121909</strong><br />
-  QQでスキャンするか、グループ番号を検索して参加できます。
-</p>
+<table align="center">
+  <tr>
+    <td align="center">
+      <strong>グループ1（満員）</strong><br />
+      <img src="../assets/qq-group.png" alt="Horizon QQグループ 1106121909 の参加用QRコード" width="240" height="240" />
+      <br />
+      <strong>QQグループ番号：1106121909</strong>
+    </td>
+    <td align="center">
+      <strong>グループ2（参加受付中）</strong><br />
+      <img src="../assets/qq-group-2.png" alt="Horizon QQグループ 1139539935 の参加用QRコード" width="240" height="240" />
+      <br />
+      <strong>QQグループ番号：1139539935</strong>
+    </td>
+  </tr>
+</table>
+
+<p align="center">QQでグループ2のQRコードを読み取るか、グループ番号 1139539935 を検索してご参加ください。</p>
 
 ### コミュニティプロジェクト
 

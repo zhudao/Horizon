@@ -1,5 +1,6 @@
 """Webhook notification service for Horizon."""
 
+import asyncio
 import json
 import logging
 import os
@@ -7,7 +8,7 @@ import re
 from rich.console import Console
 from dataclasses import asdict, dataclass
 from enum import Enum
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from datetime import datetime, timezone
 from typing import Any, List, Optional, Union, cast
 import httpx
@@ -16,6 +17,7 @@ from ..ai.localization import get_labels
 from ..ai.markdown_utils import clean_app_summary_markdown
 from ..ai.summarizer import DailySummarizer
 from ..cli.icons import get_icons
+from ..common.retry import retry_delay_within_budget
 from ..common.url_security import UnsafeURLError, safe_request, validate_http_url
 from ..models import ContentItem, WebhookConfig
 from . import feishu, wecom
@@ -23,6 +25,14 @@ from . import feishu, wecom
 logger = logging.getLogger(__name__)
 
 _MAX_RESPONSE_DETAIL_CHARS = 500
+RATE_LIMIT_RETRIES = 3
+
+
+@dataclass
+class _RetryBudget:
+    """Total sleep allowance for one delivery batch, not per message."""
+
+    remaining: float = 60.0
 
 
 class WebhookDeliveryStatus(str, Enum):
@@ -296,11 +306,18 @@ class WebhookNotifier:
         self, variables: dict
     ) -> tuple[str, str | None, dict[str, str]]:
         """Render the final request URL, body, and headers for the given variables."""
-        request_url = cast(str, _render(self.url or "", variables))
+
+        def encode(match: re.Match) -> str:
+            value = cast(str, _render(match.group(), variables))
+            # Unknown placeholders stay unchanged.
+            return value if value == match.group() else quote(value, safe="")
+
+        # A "&", "#" or line break in a value would cut or break the URL.
+        request_url = _PLACEHOLDER_RE.sub(encode, self.url or "")
         headers = _extract_headers(self.config.headers)
+        headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
         card = variables.get("_wecom_card")
         if card is not None:
-            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
             headers["Content-Type"] = "application/json"
             return request_url, card.render(), headers
 
@@ -460,7 +477,7 @@ class WebhookNotifier:
                 )
         return [message]
 
-    async def notify(self, variables: dict) -> WebhookDeliveryResult:
+    async def notify(self, variables: dict, *, budget: _RetryBudget | None = None) -> WebhookDeliveryResult:
         """Send a webhook notification with template variable substitution.
 
         If request_body is empty, sends a GET request.
@@ -524,18 +541,19 @@ class WebhookNotifier:
                             WebhookDeliveryStatus.PLATFORM_FAILURE, status_code=upload.status_code, detail=detail,
                         )
                     body_content = card.render(media_id)
-                if body_content is None:
-                    response = await safe_request(
-                        client, "GET", request_url, headers=headers
-                    )
-                else:
-                    response = await safe_request(
-                        client,
-                        "POST",
-                        request_url,
-                        content=body_content.encode("utf-8"),
-                        headers=headers,
-                    )
+                budget = budget or _RetryBudget()
+                method = "GET" if body_content is None else "POST"
+                body_kwargs = {} if body_content is None else {"content": body_content.encode("utf-8")}
+                for attempt in range(RATE_LIMIT_RETRIES + 1):
+                    response = await safe_request(client, method, request_url, headers=headers, **body_kwargs)
+                    if response.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
+                        break
+                    wait = retry_delay_within_budget(response.headers.get("Retry-After"), budget=budget.remaining)
+                    if wait is None:
+                        break
+                    budget.remaining -= wait
+                    self.console.print(f"[yellow]Webhook rate limited, retrying in {wait:g}s[/yellow]")
+                    await asyncio.sleep(wait)
 
             return self._handle_response_status(response, safe_url)
 
@@ -743,7 +761,19 @@ class WebhookNotifier:
         self.console.print(
             f"{self.icons['webhook']} Sending {lang.upper()} webhook notification...", markup=False,
         )
-        return [await self.notify(message) for message in messages]
+        budget = _RetryBudget()
+        results = []
+        for message in messages:
+            result = await self.notify(message, budget=budget)
+            results.append(result)
+            if result.status_code == 429:
+                remaining = len(messages) - len(results)
+                if remaining:
+                    detail = "Not sent because the webhook is still rate limited."
+                    self.console.print(f"Skipping {remaining} webhook messages: rate limit.", style="yellow")
+                    results.extend([WebhookDeliveryResult(WebhookDeliveryStatus.SKIPPED, detail=detail)] * remaining)
+                break
+        return results
 
     async def send_failure(
         self,

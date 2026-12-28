@@ -358,6 +358,22 @@ def test_summary_defaults_to_config_then_reads_last_generated_language(tmp_path,
     assert service.get_run_summary(run_id, "ru")["language"] == "ru"
 
 
+def test_preview_clears_the_published_path_of_the_previous_summary(tmp_path, pipeline_config):
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    run_id = service.run_store.create_run()
+    service.run_store.save_items(run_id, "filtered", [])
+
+    published = asyncio.run(
+        service.generate_summary(run_id, language="en", save_to_horizon_data=True, **pipeline_config)
+    )
+    assert published["meta"]["summary_published_path"] == published["published_path"]
+    asyncio.run(service.generate_summary(run_id, language="zh", **pipeline_config))
+
+    meta = service.get_run_meta(run_id)["meta"]
+    assert (meta["summary_language"], meta["summary_published_path"]) == ("zh", None)
+    assert Path(published["published_path"]).is_file()
+
+
 def test_stages_reuse_fetch_paths_unless_overridden(tmp_path, monkeypatch, pipeline_config):
     service = HorizonPipelineService(runs_root=tmp_path / "runs")
     monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=FetchReport([])))
@@ -695,6 +711,24 @@ def test_generate_summary_persists_informative_empty_summary(tmp_path: Path) -> 
     assert result["items_used"] == 0
     assert persisted == expected
     assert result["preview"] == expected[:1200]
+
+
+@pytest.mark.parametrize("created_at, expected", [
+    ("2026-12-01T23:30:00+00:00", "2026-12-01"),
+    (None, None),
+])
+def test_summary_is_dated_by_its_run(tmp_path, pipeline_config, created_at, expected) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    run_id = service.run_store.create_run()
+    service.run_store.save_items(run_id, "filtered", [])
+    service.run_store.update_meta(run_id, {"created_at": created_at})
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    result = asyncio.run(service.generate_summary(run_id, save_to_horizon_data=True, **pipeline_config))
+
+    date = expected or today
+    assert Path(result["published_path"]).name == f"horizon-{date}-en.md"
+    assert date in result["preview"].splitlines()[0]
 
 
 def test_generate_summary_requires_a_saved_stage(tmp_path: Path) -> None:

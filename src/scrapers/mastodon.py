@@ -1,0 +1,228 @@
+"""Mastodon public API scraper implementation."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from pydantic import ValidationError
+
+from .. import __version__
+from ..common.datetime import ensure_utc, parse_timestamp
+from ..common.html import html_to_text
+from ..common.retry import retry_delay_within_budget
+from ..models import (
+    ContentItem,
+    MastodonAccountConfig,
+    MastodonConfig,
+    MastodonHashtagConfig,
+    SourceType,
+)
+from .base import BaseScraper, FetchResult
+from .social import FeedRequest, card_text, collect_feeds, count_or_zero, post_title
+
+logger = logging.getLogger(__name__)
+
+USER_AGENT = f"Mozilla/5.0 (compatible; Horizon/{__version__}; +https://github.com/thysrael/horizon)"
+MAX_RETRY_AFTER_SEC = 60
+
+Target = MastodonAccountConfig | MastodonHashtagConfig
+
+
+class MastodonScraper(BaseScraper):
+    """Scraper for public Mastodon posts via the unauthenticated REST API."""
+
+    SOURCE_TYPE = SourceType.MASTODON
+
+    def __init__(self, config: MastodonConfig, http_client: httpx.AsyncClient):
+        super().__init__(config.model_dump(), http_client)
+        self.mastodon_config = config
+
+    async def fetch(self, since: datetime) -> FetchResult:
+        if not self.mastodon_config.enabled:
+            return FetchResult()
+
+        since = ensure_utc(since)
+        default = self.mastodon_config.default_instance
+        targets: list[FeedRequest] = []
+        for account in self.mastodon_config.accounts:
+            if account.enabled and account.acct:
+                user, instance = account.resolve(default)
+                targets.append((f"@{user}@{instance}", self._fetch_account(account, instance, since)))
+        for tag in self.mastodon_config.hashtags:
+            if tag.enabled and tag.tag:
+                instance = tag.instance or default
+                targets.append((f"#{tag.tag}@{instance}", self._fetch_hashtag(tag, instance, since)))
+        return await collect_feeds(targets)
+
+    async def _fetch_account(
+        self,
+        cfg: MastodonAccountConfig,
+        instance: str,
+        since: datetime,
+    ) -> list[ContentItem]:
+        lookup = await self._get_json(
+            f"https://{instance}/api/v1/accounts/lookup",
+            {"acct": cfg.acct},
+        )
+        if not isinstance(lookup, dict):
+            raise TypeError("Mastodon returned an invalid account")
+        account_id = str(lookup.get("id") or "").strip()
+        if not account_id:
+            raise TypeError("Mastodon returned an invalid account")
+        payload = await self._get_json(
+            f"https://{instance}/api/v1/accounts/{quote(account_id, safe='')}/statuses",
+            {
+                "limit": cfg.fetch_limit,
+                "exclude_replies": cfg.exclude_replies,
+                "exclude_reblogs": cfg.exclude_reblogs,
+            },
+        )
+        return self._parse_statuses(payload, cfg, instance, since)
+
+    async def _fetch_hashtag(
+        self,
+        cfg: MastodonHashtagConfig,
+        instance: str,
+        since: datetime,
+    ) -> list[ContentItem]:
+        params: dict[str, Any] = {"limit": cfg.fetch_limit}
+        if cfg.local:
+            params["local"] = True
+        payload = await self._get_json(
+            f"https://{instance}/api/v1/timelines/tag/{quote(cfg.tag, safe='')}",
+            params,
+        )
+        return self._parse_statuses(payload, cfg, instance, since)
+
+    def _parse_statuses(
+        self,
+        payload: Any,
+        cfg: Target,
+        instance: str,
+        since: datetime,
+    ) -> list[ContentItem]:
+        if not isinstance(payload, list):
+            raise TypeError("Mastodon returned invalid statuses")
+        items: list[ContentItem] = []
+        for entry in payload:
+            item = self._parse_status(entry, cfg, instance, since)
+            if item:
+                items.append(item)
+                if len(items) >= cfg.fetch_limit:
+                    break
+        return items
+
+    def _parse_status(
+        self,
+        entry: Any,
+        cfg: Target,
+        instance: str,
+        since: datetime,
+    ) -> ContentItem | None:
+        if not isinstance(entry, dict):
+            return None
+        reblog = entry.get("reblog")
+        if isinstance(cfg, MastodonAccountConfig) and cfg.exclude_reblogs and reblog:
+            return None
+        if cfg.exclude_replies and entry.get("in_reply_to_id"):
+            return None
+
+        published_at = parse_timestamp(entry.get("created_at"))
+        if published_at is None or published_at < since:
+            return None
+
+        source = reblog if isinstance(reblog, dict) else entry
+        favourites = count_or_zero(source.get("favourites_count"))
+        if favourites < cfg.min_favourites:
+            return None
+
+        language = str(source.get("language") or "").strip() or None
+        wanted = (cfg.language or "").strip()
+        if wanted and (language or "").casefold() != wanted.casefold():
+            return None
+
+        url = str(source.get("url") or "").strip() or str(source.get("uri") or "").strip()
+        status_id = str(source.get("id") or "").strip()
+        if not url or not status_id:
+            return None
+
+        account = source.get("account") if isinstance(source.get("account"), dict) else {}
+        # Remote accounts already carry their home domain in acct.
+        acct = str(account.get("acct") or account.get("username") or "").strip().lstrip("@")
+        display_name = str(account.get("display_name") or "").strip() or None
+
+        body = html_to_text(str(source.get("content") or "")).strip()
+        spoiler = str(source.get("spoiler_text") or "").strip()
+        card = source.get("card") if isinstance(source.get("card"), dict) else {}
+        card_url = str(card.get("url") or "").strip()
+        options = self._poll_options(source.get("poll"))
+        title = post_title(body, fallback=spoiler or str(card.get("title") or "").strip() or options)
+        if not title:
+            return None
+        parts = (f"CW: {spoiler}" if spoiler else "", body, card_text(card, card_url), options)
+        content = "\n\n".join(filter(None, parts))
+        metadata = {
+            "instance": instance,
+            "acct": acct or None,
+            "display_name": display_name,
+            "favourites": favourites,
+            "reblogs": count_or_zero(source.get("reblogs_count")),
+            "replies": count_or_zero(source.get("replies_count")),
+            "language": language,
+            "card_url": card_url or None,
+            "hashtag": cfg.tag if isinstance(cfg, MastodonHashtagConfig) else None,
+            "category": cfg.category,
+        }
+
+        try:
+            return ContentItem(
+                id=self._generate_id(
+                    SourceType.MASTODON.value, "status", f"{instance}/{status_id}"
+                ),
+                source_type=self.SOURCE_TYPE,
+                title=title,
+                url=url,
+                content=content,
+                author=display_name or acct or None,
+                published_at=published_at,
+                profile=cfg.profile,
+                metadata={key: value for key, value in metadata.items() if value is not None},
+            )
+        except ValidationError as exc:
+            logger.warning("Skipping invalid Mastodon status %s: %s", url, exc)
+            return None
+
+    async def _get_json(self, url: str, params: dict[str, Any]) -> Any:
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        response = await self.client.get(
+            url, params=params, headers=headers, follow_redirects=True
+        )
+        if response.status_code == 429:
+            retry_after = retry_delay_within_budget(
+                response.headers.get("Retry-After"), budget=MAX_RETRY_AFTER_SEC
+            )
+            if retry_after is None:
+                logger.warning(
+                    "Mastodon requested more than %gs of backoff; skipping retry",
+                    MAX_RETRY_AFTER_SEC,
+                )
+            else:
+                logger.warning("Mastodon rate limited, retrying after %gs", retry_after)
+                await asyncio.sleep(retry_after)
+                response = await self.client.get(
+                    url, params=params, headers=headers, follow_redirects=True
+                )
+        response.raise_for_status()
+        return response.json()
+
+    @staticmethod
+    def _poll_options(poll: Any) -> str:
+        if not isinstance(poll, dict) or not isinstance(poll.get("options"), list):
+            return ""
+        titles = (str(option.get("title") or "").strip() for option in poll["options"] if isinstance(option, dict))
+        return "\n".join(filter(None, titles))

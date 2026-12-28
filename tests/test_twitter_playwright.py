@@ -230,8 +230,9 @@ def scrape(monkeypatch, tmp_path):
     fake.get_event_loop = lambda: SimpleNamespace(time=lambda: next(clock))
     monkeypatch.setattr(twitter_playwright, "asyncio", fake)
 
-    def run(initial=None, *, after_scroll=None, errors=None):
+    def run(initial=None, *, after_scroll=None, scrolls=1, at_bottom=False, errors=None):
         handlers = {}
+        scrolled = iter(range(1, 1000))
 
         async def send(operation, result, **extra):
             payload = {"data": {"user": {"result": result}}, **extra}
@@ -243,12 +244,13 @@ def scrape(monkeypatch, tmp_path):
                 await send("UserTweets", initial, errors=errors)
 
         async def scroll(*args):
-            if after_scroll is not None:
+            if next(scrolled) == scrolls and after_scroll is not None:
                 await send("UserTweets", after_scroll)
 
         page = SimpleNamespace(
             on=handlers.__setitem__, goto=load, mouse=SimpleNamespace(move=scroll),
-            route=AsyncMock(), close=AsyncMock(), evaluate=AsyncMock(return_value=""),
+            route=AsyncMock(), close=AsyncMock(),
+            evaluate=AsyncMock(side_effect=lambda script: at_bottom if "scrollHeight" in script else ""),
         )
         context = SimpleNamespace(new_page=AsyncMock(return_value=page))
         return asyncio.run(_make_scraper(tmp_path)._scrape_user(context, "alice", SINCE))
@@ -260,6 +262,14 @@ def scrape(monkeypatch, tmp_path):
 def test_waits_for_posts(scrape, initial):
     tweets = scrape(initial, after_scroll=_timeline({"user": ACCOUNT}, POST))
     assert [tweet["text"] for tweet in tweets] == ["New post"]
+
+
+@pytest.mark.parametrize("at_bottom, last_scroll", [(True, 3), (False, 11)], ids=["at-bottom", "time-limit"])
+def test_keeps_posts_from_the_last_scroll(scrape, at_bottom, last_scroll):
+    timeline = _timeline(POST)
+    tweets = scrape(after_scroll=timeline, scrolls=last_scroll, at_bottom=at_bottom)
+    assert [tweet["text"] for tweet in tweets] == ["New post"]
+    assert scrape(after_scroll=timeline, scrolls=last_scroll + 1, at_bottom=at_bottom) is None
 
 
 @pytest.mark.parametrize("response", [
@@ -287,3 +297,37 @@ def test_nested_timeline_excludes_quotes_and_reposts(scrape):
     }
     tweets = scrape({**ACCOUNT, **_timeline(post, textless, field="timeline_v2")})
     assert [tweet["tweet_id"] for tweet in tweets] == ["1"]
+
+
+def test_long_posts_and_reposts_keep_their_full_text(scrape, tmp_path):
+    def post(id, text, note=None, **legacy):
+        extra = {"note_tweet": {"note_tweet_results": {"result": note}}} if note else {}
+        return {"rest_id": id, "legacy": {**POST["legacy"], "full_text": text, **legacy}, **extra}
+
+    def repost(id, original):
+        return post(id, "RT @bob: Cut…", retweeted_status_result={"result": original})
+
+    note = {"text": "Write &lt; for <"}
+    tweets = scrape(_timeline(
+        post("1", "Cut", note),
+        repost("2", post("20", "Write &amp;lt; for &lt;")),
+        repost("3", post("30", "Cut", note)),
+        repost("4", {"__typename": "TweetWithVisibilityResults", "tweet": post("40", "Whole")}),
+        repost("5", {"__typename": "TweetTombstone"}),
+        repost("6", post("60", 42)),
+        post("7", "Cut", ["unexpected"]),
+        post("8", "Cut", {"text": 42}),
+        post("9", "Last"),
+    ))
+    scraper = _make_scraper(tmp_path)
+    assert [scraper._parse_tweet(tweet, "alice").content for tweet in tweets] == [
+        "Write &lt; for <",
+        "RT @bob: Write &lt; for <",
+        "RT @bob: Write &lt; for <",
+        "RT @bob: Whole",
+        "RT @bob: Cut…",
+        "RT @bob: Cut…",
+        "Cut",
+        "Cut",
+        "Last",
+    ]

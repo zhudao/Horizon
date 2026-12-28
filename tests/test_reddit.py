@@ -13,7 +13,6 @@ from src.models import (
     RedditUserConfig,
     SourceType,
 )
-from src.scrapers.base import retry_after_seconds
 from src.scrapers.reddit import REDDIT_HEADERS, RedditScraper
 
 
@@ -85,32 +84,11 @@ def _listing_payload() -> dict:
     }
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("7", 7),
-        ("not a date", 5),
-        (None, 5),
-    ],
-)
-def test_retry_after_delta_and_invalid_fallback(value, expected):
-    assert retry_after_seconds(value) == expected
-
-
-def test_retry_after_http_date_rounds_up_and_expired_date_is_zero():
-    now = datetime(2026, 1, 5, 0, 0, 0, tzinfo=timezone.utc)
-    assert retry_after_seconds(
-        format_datetime(now + timedelta(seconds=1), usegmt=True), now
-    ) == 1
-    assert retry_after_seconds(
-        format_datetime(now - timedelta(seconds=1), usegmt=True), now
-    ) == 0
-
-
-def test_reddit_429_http_date_retries_once(monkeypatch):
+@pytest.mark.parametrize("delay, status, attempts", [(5, 200, 2), (3600, 429, 1)])
+def test_reddit_429_http_date_respects_wait_budget(monkeypatch, delay, status, attempts):
     requests = []
     now = datetime.now(timezone.utc)
-    retry_at = now + timedelta(seconds=5)
+    retry_at = now + timedelta(seconds=delay)
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -126,13 +104,13 @@ def test_reddit_429_http_date_retries_once(monkeypatch):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     scraper = RedditScraper(_make_config(fetch_comments=0), client)
 
-    response = asyncio.run(scraper._reddit_get("https://www.reddit.com/test", {}))
+    response = asyncio.run(scraper._get_with_retry("https://www.reddit.com/test", {}, REDDIT_HEADERS))
     asyncio.run(client.aclose())
-
-    assert response == {"ok": True}
-    assert len(requests) == 2
-    sleep.assert_awaited_once()
-    assert sleep.await_args.args[0] in {4, 5}
+    assert response.status_code == status
+    assert len(requests) == attempts
+    assert sleep.await_count == attempts - 1
+    if sleep.await_count:
+        assert sleep.await_args.args[0] in {4, 5}
 
 
 def _old_listing_html() -> str:
@@ -297,6 +275,26 @@ def test_reddit_listing_filtered_by_min_score_does_not_fall_back():
     assert result.failures == {}
 
 
+def test_login_redirect_is_not_an_empty_listing():
+    def handler(request):
+        if request.url.path == "/login/":
+            return httpx.Response(200, text="Sign in")
+        if request.url.host == "old.reddit.com":
+            return httpx.Response(302, headers={"Location": "/login/?reason=lor2"})
+        return httpx.Response(403 if request.url.path.endswith(".json") else 404)
+
+    async def run():
+        config = _make_config(fetch_comments=0)
+        config.users = [RedditUserConfig(username="tester")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await RedditScraper(config, client).fetch(datetime.now(timezone.utc))
+
+    result = asyncio.run(run())
+    assert result.status == "failure"
+    assert "HTML: redirected to login; JSON: HTTP 403; RSS: HTTP 404" in result.failures["r/LocalLLaMA"]
+    assert "JSON: HTTP 403; HTML: redirected to login" in result.failures["u/tester"]
+
+
 def test_reddit_listing_old_failure_falls_back_to_json_then_rss():
     requests = []
 
@@ -360,7 +358,9 @@ def test_reddit_user_profile_propagates() -> None:
         fetch_comments=0,
     )
     scraper = RedditScraper(config, AsyncMock())
-    scraper._reddit_get = AsyncMock(return_value=_listing_payload())
+    payload = _listing_payload()
+    del payload["data"]["children"][0]["data"]["score"]
+    scraper._reddit_get = AsyncMock(return_value=payload)
 
     items = asyncio.run(
         scraper.fetch(datetime.now(timezone.utc) - timedelta(hours=1))
@@ -368,6 +368,7 @@ def test_reddit_user_profile_propagates() -> None:
 
     assert len(items) == 1
     assert items[0].profile == "user-profile"
+    assert items[0].metadata["score"] is None
 
 
 def test_reddit_comments_use_old_reddit_first():
@@ -717,11 +718,16 @@ def test_old_reddit_crosspost_relative_url_keeps_the_listing():
             "https://www.reddit.com/r/MachineLearning/comments/orig99/original_post/",
         ),
         ("https://example.com/article?x=1", "https://example.com/article?x=1"),
+        ("https://example.com/" + "a" * 2100, "https://www.reddit.com/r/tester/comments/post1/title/"),
+        ("https://example.com:bad/", "https://www.reddit.com/r/tester/comments/post1/title/"),
+        ("http://[invalid", "https://www.reddit.com/r/tester/comments/post1/title/"),
     ],
 )
 def test_reddit_json_link_post_url_is_absolute(url, expected):
     payload = _listing_payload()
-    payload["data"]["children"][0]["data"].update(is_self=False, url=url)
+    payload["data"]["children"][0]["data"].update(
+        is_self=False, url=url, permalink="/r/tester/comments/post1/title/"
+    )
     config = RedditConfig(
         enabled=True,
         subreddits=[],
@@ -737,7 +743,8 @@ def test_reddit_json_link_post_url_is_absolute(url, expected):
     assert [str(item.url) for item in result.items] == [expected]
 
 
-def test_reddit_user_json_blocked_falls_back_to_old_html():
+@pytest.mark.parametrize("attribute, expected", [('data-score="0"', 0), ("", None)])
+def test_reddit_user_json_blocked_falls_back_to_old_html(attribute, expected):
     requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -745,7 +752,7 @@ def test_reddit_user_json_blocked_falls_back_to_old_html():
         if request.url.path.endswith("/submitted.json"):
             return httpx.Response(403, text="blocked")
         if request.url.host == "old.reddit.com" and request.url.path == "/user/spez/submitted/":
-            return httpx.Response(200, text=_old_listing_html())
+            return httpx.Response(200, text=_old_listing_html().replace('data-score="42"', attribute))
         raise AssertionError(f"unexpected url: {request.url}")
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -766,3 +773,26 @@ def test_reddit_user_json_blocked_falls_back_to_old_html():
     assert len(result.items) == 1
     assert result.items[0].title == "Old HTML post"
     assert result.items[0].profile == "user-profile"
+    assert result.items[0].metadata["score"] == expected
+
+
+def test_comments_of_at_most_two_posts_are_requested_at_once():
+    running, most = 0, 0
+
+    async def handler(request):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return httpx.Response(200, text=_old_comments_html())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            scraper = RedditScraper(_make_config(fetch_comments=2), client)
+            return await asyncio.gather(*(scraper._fetch_comments("LocalLLaMA", f"p{i}") for i in range(6)))
+
+    comments = asyncio.run(run())
+
+    assert [len(found) for found in comments] == [2] * 6
+    assert most == 2

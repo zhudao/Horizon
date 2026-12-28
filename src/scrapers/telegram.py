@@ -2,19 +2,19 @@
 
 import asyncio
 import logging
-import math
-import re
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime
 from typing import List, Optional
 
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import HttpUrl, ValidationError
 
-from .base import BaseScraper, FetchResult
 from .. import __version__
-from ..models import ContentItem, TelegramConfig, TelegramChannelConfig, SourceType
+from ..common.datetime import ensure_utc, parse_timestamp
+from ..common.retry import retry_delay_within_budget
+from ..models import ContentItem, SourceType, TelegramChannelConfig, TelegramConfig
+from .base import BaseScraper, FetchResult
+from .social import post_title
 
 logger = logging.getLogger(__name__)
 
@@ -56,20 +56,11 @@ class TelegramScraper(BaseScraper):
             try:
                 response = await self.client.get(url, headers=headers, follow_redirects=True, timeout=120.0)
                 if response.status_code == 429:
-                    try:
-                        retry_after = int(response.headers.get("Retry-After", 5))
-                    except ValueError:
-                        try:
-                            retry_at = parsedate_to_datetime(response.headers["Retry-After"])
-                            if retry_at.tzinfo is None:
-                                retry_at = retry_at.replace(tzinfo=timezone.utc)
-                            retry_after = math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds())
-                        except (TypeError, ValueError, OverflowError):
-                            retry_after = 5
-                    retry_after = max(0, retry_after)
-                    logger.warning("Telegram rate limited for %s, retrying after %ds", cfg.channel, retry_after)
-                    await asyncio.sleep(retry_after)
-                    response = await self.client.get(url, headers=headers, follow_redirects=True, timeout=120.0)
+                    retry_after = retry_delay_within_budget(response.headers.get("Retry-After"))
+                    if retry_after is not None:
+                        logger.warning("Telegram rate limited for %s, retrying after %gs", cfg.channel, retry_after)
+                        await asyncio.sleep(retry_after)
+                        response = await self.client.get(url, headers=headers, follow_redirects=True, timeout=120.0)
                 response.raise_for_status()
                 return self._parse_channel_html(response.text, cfg, since)
             except httpx.HTTPError as exc:
@@ -93,6 +84,9 @@ class TelegramScraper(BaseScraper):
     ) -> List[ContentItem]:
         soup = BeautifulSoup(html, "html.parser")
         messages = soup.select("div.tgme_widget_message[data-post]")
+        # Telegram redirects group previews to a landing page with HTTP 200.
+        if not messages and soup.select_one("div.tgme_page"):
+            raise ValueError("Telegram returned a landing page. Use a public channel with a web preview.")
 
         items = []
         for msg in messages[-cfg.fetch_limit:]:
@@ -111,16 +105,9 @@ class TelegramScraper(BaseScraper):
         if not msg_id:
             return None
 
-        # Extract timestamp
         time_el = msg_el.select_one("time[datetime]")
-        if not time_el:
-            return None
-        try:
-            published_at = datetime.fromisoformat(time_el["datetime"].replace("Z", "+00:00"))
-        except (ValueError, KeyError):
-            return None
-
-        if published_at < since:
+        published_at = parse_timestamp(time_el["datetime"]) if time_el else None
+        if published_at is None or published_at < ensure_utc(since):
             return None
 
         # Extract message text
@@ -138,7 +125,8 @@ class TelegramScraper(BaseScraper):
             return None
 
         # Generate title from first paragraph
-        title = self._make_title(text)
+        first_para = text.partition("\n\n")[0].replace("\n", " ")
+        title = post_title(first_para, cjk_only=True)
 
         # Find first external link as canonical URL; fallback to message URL
         msg_url = f"{TELEGRAM_LINK_BASE}/{channel}/{msg_id}"
@@ -163,19 +151,3 @@ class TelegramScraper(BaseScraper):
             profile=cfg.profile,
             metadata={"msg_url": msg_url, "channel": channel, "category": cfg.category},
         )
-
-    @staticmethod
-    def _make_title(text: str) -> str:
-        # Take first paragraph (split on double newline)
-        first_para = text.split("\n\n")[0].replace("\n", " ").strip()
-
-        if len(first_para) <= 80:
-            return first_para
-
-        # Try to break at a Chinese sentence-ending punctuation within first 80 chars
-        match = re.search(r"[。！？]", first_para[:80])
-        if match:
-            return first_para[: match.end()]
-
-        # Fallback: hard truncate
-        return first_para[:80]

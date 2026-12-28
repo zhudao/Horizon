@@ -27,6 +27,8 @@ _ITEM = re.compile(
 )
 _TAG_LABELS = "|".join(re.escape(labels["tags"]) for labels in LABELS.values())
 _TAGS = re.compile(rf"^\*\*(?:{_TAG_LABELS})\*\*[:：]\s*(.*)$", re.MULTILINE)
+# A source name can include a Markdown-escaped underscore, e.g. google\_news.
+_SOURCE_LINE = re.compile(r"^(?:[a-z]|\\?_)+ · ")
 # A word ends where the script changes: Arabic writes "and" or "to" together with the next
 # word, also with a Latin name, and Japanese writes kana right behind kanji.
 # Group 1 is indexed in pairs of characters: Chinese and Japanese have no spaces, and
@@ -40,6 +42,8 @@ _WORDS = re.compile(
     rf"|[{_LATIN}]+(?:\.[{_LATIN}]+)*[+#]*"
     rf"|[^\W_{_LATIN}{_HAN}{_KANA}{_HANGUL}]+"
 )
+# Arabic vowel signs are optional, and \w does not include them.
+_ARABIC_VOWEL_SIGNS = re.compile("[\u064b-\u065f\u0670]")
 _STOP_WORDS = set("a an and are as at be by for from in is it of on or the to was with".split())
 
 
@@ -51,7 +55,8 @@ def _plain_text(text: str) -> str:
 def _tokenize(text: str) -> list[str]:
     """Use whole words and overlapping CJK bigrams, without a segmenter."""
     terms = []
-    for match in _WORDS.finditer(unicodedata.normalize("NFC", text).casefold()):
+    text = _ARABIC_VOWEL_SIGNS.sub("", unicodedata.normalize("NFC", text).casefold())
+    for match in _WORDS.finditer(text):
         word = match[0]
         if match[1] and len(word) > 1:
             terms.extend(word[index:index + 2] for index in range(len(word) - 1))
@@ -102,7 +107,7 @@ def _read_entries(directory: Path) -> list[HistoryEntry]:
             summary = re.split(r"\n\s*\n", body, maxsplit=1)[0]
             # Only the leading main summary is evidence. Exclude background,
             # previous history callbacks, comments, and reference lists.
-            if summary.startswith(("#", "<", "*")) or re.match(r"^[a-z_]+ · ", summary):
+            if summary.startswith(("#", "<", "*")) or _SOURCE_LINE.match(summary):
                 summary = ""
             title, url = _plain_text(heading[1]), html.unescape(heading[2])
             summary = _plain_text(summary)

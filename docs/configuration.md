@@ -247,7 +247,7 @@ temperature in the same call, with at most one retry per parameter.
 {
   "ai": {
     "provider": "gemini",
-    "model": "gemini-2.0-flash",
+    "model": "gemini-3.6-flash",
     "api_key_env": "GOOGLE_API_KEY",
     "throttle_sec": 0
   }
@@ -452,6 +452,8 @@ otherwise return reasoning text instead of the requested JSON:
 }
 ```
 
+For `gemini`, leave out the API version: `/v1beta` is added to the URL automatically.
+
 For OpenAI-compatible gateways, Horizon sends `temperature` by default. If a newer reasoning-style model rejects that parameter with an error such as `temperature is deprecated for this model`, Horizon retries once without it and remembers that capability for later requests.
 
 ## Information Sources
@@ -467,7 +469,8 @@ Source entries also accept `profile`:
 
 An unknown profile ID is an error. For nested sources, set the field on the
 item-producing entry, such as an RSS feed, Reddit subreddit or user, Telegram
-channel, Bluesky user or keyword query, or OpenBB watchlist. See
+channel, Bluesky user or keyword query, Mastodon account or hashtag, or OpenBB
+watchlist. See
 [Source Routing](profiles.md#source-routing) for validation and fallback rules.
 
 ### GitHub
@@ -547,7 +550,7 @@ Trending items are snapshots of the live chart: item ids are date-scoped (`githu
 
 ### Reddit
 
-Reddit scraping is free and does not require API keys. Subreddit posts and comments prefer `old.reddit.com`; JSON and RSS endpoints are used as fallbacks when needed.
+Horizon requests Reddit listings without signing in. Reddit may redirect visitors to login or block requests even for public communities. If a listing fails, check the reported `r/` or `u/` entry: a login redirect followed by JSON 403 and RSS 404 indicates that anonymous access failed, not necessarily that the subreddit is missing. Check the name and public visibility, or disable the affected source if access remains unavailable.
 
 ```json
 {
@@ -580,6 +583,8 @@ Reddit scraping is free and does not require API keys. Subreddit posts and comme
 ### Telegram
 
 Telegram scraping uses the public web preview at `https://t.me/s/<channel>`, so no API key is required. Only public channels are supported.
+
+If Telegram returns a landing page, as it does for public groups, Horizon reports a fetch failure for that username. A channel preview with no recent posts still counts as a successful empty result.
 
 ```json
 {
@@ -699,6 +704,63 @@ Bluesky scraping uses the unauthenticated ATProto AppView HTTP API, so no app pa
 - `profile` — optional processing profile on the source, a user, or a query
 
 Results are limited to the current collection window. HTTP 429 responses wait for `Retry-After` (capped at 60 seconds) and retry once. A failing handle or query is reported without aborting the rest of the Bluesky fetch.
+
+### Mastodon
+
+Horizon uses the public Mastodon REST API without a login or app token. Some instances restrict anonymous access, especially to hashtag timelines. Account feeds use `GET /api/v1/accounts/lookup` then `GET /api/v1/accounts/{id}/statuses`. Hashtag timelines use `GET /api/v1/timelines/tag/{tag}`.
+
+`acct` accepts `@user@instance.tld`, `user@instance.tld`, or a local username with `instance` / `default_instance`. Instance values may include a scheme and trailing slashes (`https://mastodon.social/`) and are stored as hostnames. Within each profile route, the scraper keeps the first match for each instance and status ID. Cross-source URL deduplication runs separately.
+
+```json
+{
+  "sources": {
+    "mastodon": {
+      "enabled": true,
+      "default_instance": "mastodon.social",
+      "accounts": [
+        {
+          "acct": "@Gargron@mastodon.social",
+          "enabled": true,
+          "fetch_limit": 40,
+          "min_favourites": 0,
+          "exclude_replies": true,
+          "exclude_reblogs": true,
+          "profile": "tech-news"
+        }
+      ],
+      "hashtags": [
+        {
+          "tag": "opensource",
+          "local": false,
+          "fetch_limit": 40,
+          "min_favourites": 0,
+          "exclude_replies": true,
+          "language": "en",
+          "profile": "tech-news"
+        }
+      ]
+    }
+  }
+}
+```
+
+- `enabled` — enable or disable Mastodon fetching globally (default: `false`)
+- `default_instance` — hostname used when an account or hashtag omits `instance` (default: `mastodon.social`)
+- `accounts` — public accounts to monitor
+- `acct` — Mastodon address; a leading `@` is stripped. `user@instance` selects that instance unless `instance` is set
+- `hashtags` — public hashtag timelines
+- `tag` — hashtag name; a leading `#` is stripped
+- `instance` — optional hostname for that account or hashtag (scheme and trailing slashes are stripped)
+- `local` — when `true`, hashtag results are limited to the selected instance
+- `fetch_limit` — statuses requested per account or hashtag (default: `40`, API cap `40`)
+- `min_favourites` — skip statuses with fewer favourites than this threshold (default: `0`)
+- `exclude_replies` — skip replies (defaults: `true`; also sent to the account statuses API)
+- `exclude_reblogs` — skip boosts on account feeds (default: `true`; also sent to the account statuses API)
+- `language` — optional case-insensitive match against `status.language`
+- `category` — optional tag for balanced digest grouping; set per account or hashtag
+- `profile` — optional processing profile on an account or hashtag
+
+Results are limited to the current collection window. HTTP 429 responses wait for `Retry-After` (delta-seconds or HTTP-date) up to 60 seconds and retry once. If the server asks for a longer delay, Horizon skips that retry rather than sending it early. A failing account or hashtag is reported without aborting the rest of the Mastodon fetch.
 
 ### OpenBB Financial News
 
@@ -981,6 +1043,7 @@ Webhook notification is optional and disabled unless `webhook.enabled` is `true`
 - `enabled`: Turns webhook delivery on or off. The default is `false`.
 - `url_env`: Environment variable that contains the webhook URL. For example, set `HORIZON_WEBHOOK_URL=https://...` in `.env`. If it is missing or empty, Horizon prints a warning and skips the webhook.
 - `delivery`: Controls how messages are sent. Use `summary` for one full message, or `summary_and_items` for one overview message followed by one message per selected item.
+  On HTTP 429, Horizon retries a message up to three times, following `Retry-After` (default: 5 seconds). Each language’s batch has a total wait budget of 60 seconds. If the requested delay exceeds the remaining budget or retries run out, Horizon reports the current message as failed and counts unsent messages toward the delivery total. It does not retry network errors or errors in HTTP 200 response bodies.
 - `overview_position`: Controls where the overview is sent in `summary_and_items` mode. Use `first` for the traditional order, or `last` to send item details in reverse and keep the overview as the newest chat message.
 - `platform`: Optional webhook platform hint. Use `generic` by default, or `feishu` / `lark` to enable platform-specific card rendering, or `wecom` for WeCom (企业微信) group robot webhooks. With `generic`, a JSON response with a `code` other than `0` or `200`, a non-zero `errcode`, or `"ok": false` counts as a failed delivery, even when the HTTP status is 200.
 - `layout`: Controls the message layout. Use `markdown` for templated Markdown delivery, or `collapsible` with `platform: "feishu"` / `"lark"` for a single Feishu Card JSON 2.0 message with each item in a collapsed panel.

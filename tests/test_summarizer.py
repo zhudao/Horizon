@@ -1,9 +1,11 @@
 """Unit tests for daily summary rendering."""
 
 import asyncio
+import html
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.etree import ElementTree
 
 import markdown
 import pytest
@@ -584,6 +586,27 @@ def test_generate_empty_summary_zh_uses_localized_analyzed_line():
     assert "Analyzed 10 items" not in result
 
 
+def test_generate_summary_keeps_only_characters_allowed_in_feeds():
+    bad = "set \x08eta\x1b\ufffe\ud83d\x0c🦊 ok"
+    item = _make_item(1)
+    item.author = bad
+    item.processing.analysis.tags = [bad]
+    item.processing.artifacts["en"] = ContentArtifact(
+        language="en",
+        title=bad,
+        blocks=[
+            ContentBlock(id="summary", title="Summary", content=bad, primary=True),
+            ContentBlock(id="background", title=bad, content=bad),
+        ],
+        sources=[ArtifactSource(id="ref-1", title=bad, url="https://example.com/ref")],
+    )
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+
+    assert result.count("set eta 🦊 ok") >= 6
+    assert ElementTree.fromstring(f"<p>{html.escape(result)}</p>").text == result
+
+
 def test_generate_summary_escapes_untrusted_text_in_all_output_contexts():
     summarizer = DailySummarizer()
     item = _make_item(1)
@@ -749,23 +772,30 @@ def test_generate_summary_rejects_unsafe_urls_and_quote_injection():
     assert '<script>' not in result
 
 
-def test_generate_summary_preserves_normal_http_links():
+def test_summary_preserves_http_links_and_lists_each_reference_url_once():
     summarizer = DailySummarizer()
     item = _make_item(1)
     item.metadata["discussion_url"] = "https://example.com/discuss?id=1#comments"
-    item.processing.artifacts["en"].sources = [
-        ArtifactSource(
-            id="useful",
-            title="Useful reference",
-            url="https://docs.example.com/path?q=one&lang=en",
-        )
+    url = "https://docs.example.com/path?q=one&lang=en"
+    artifact = item.processing.artifacts["en"]
+    artifact.blocks = [
+        ContentBlock(id="background", title="Background", content="Context.", source_refs=["a"]),
+        ContentBlock(id="impact", title="Impact", content="Effect.", source_refs=["b", "c"]),
+    ]
+    artifact.sources = [
+        ArtifactSource(id="a", title="Useful reference", url=url),
+        ArtifactSource(id="b", title="Duplicate", url=url),
+        ArtifactSource(id="c", title="Other", url="https://docs.example.com/path?q=two"),
     ]
 
     result = _run_async(summarizer.generate_summary([item], "2026-04-25", 1))
 
     assert "[Important Item 1](https://example.com/items/1)" in result
     assert "[Discussion](https://example.com/discuss?id=1#comments)" in result
-    assert 'href="https://docs.example.com/path?q=one&amp;lang=en"' in result
+    assert re.findall(r'<li><a href="([^"]+)">([^<]+)</a></li>', result) == [
+        ("https://docs.example.com/path?q=one&amp;lang=en", "Useful reference"),
+        ("https://docs.example.com/path?q=two", "Other"),
+    ]
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from dotenv import load_dotenv
 from rich.console import Console
 
+from src.ai.client import create_ai_client
 from src.models import AIConfig, AIProvider, Config
 from src.setup import wizard
 
@@ -20,6 +24,7 @@ def _prepare_main(monkeypatch, load_presets_calls):
         load_presets_calls.append(kwargs)
         raise _StopWizard()
 
+    monkeypatch.setattr(wizard, "load_dotenv", lambda: None)
     monkeypatch.setattr(wizard, "configure_logging", lambda console, level=None: None)
     monkeypatch.setattr(wizard.console, "print", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -63,6 +68,25 @@ def test_configure_ai_allows_ollama_without_api_key(monkeypatch):
         languages=["zh", "en"],
     )
     assert prompt_consoles == [wizard.console] * 5
+
+
+@pytest.mark.parametrize("endpoint, warned", [("https://example.openai.azure.com", False), ("", True)])
+def test_configure_ai_saves_a_usable_azure_config(monkeypatch, endpoint, warned):
+    answers = {"AI provider": "azure", "Model name": "my-deployment", "Azure API version": "2025-01-01-preview"}
+    printed = []
+    monkeypatch.setattr(wizard, "load_dotenv", lambda: None)
+    monkeypatch.setattr(wizard.Prompt, "ask", lambda text, default=None, **kwargs: answers.get(text, default))
+    monkeypatch.setattr(wizard.console, "print", lambda *args, **kwargs: printed.append(str(args)))
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", endpoint)
+
+    config = wizard.configure_ai()
+
+    assert config.azure_endpoint_env == "AZURE_OPENAI_ENDPOINT"
+    assert config.api_version == "2025-01-01-preview"
+    assert any("AZURE_OPENAI_ENDPOINT is not set" in text for text in printed) is warned
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    assert create_ai_client(config).model == "my-deployment"
 
 
 def test_ai_recommendations_available_for_ollama_without_api_key():
@@ -114,13 +138,19 @@ def test_build_config_hackernews_follows_selection_and_count():
     assert wizard._count_sources(rss_config) == 1
     assert default_config.sources.hackernews.enabled is False
     assert wizard._count_sources(default_config) == 0
-    assert default_config.processing.profile_settings["tech-news"].threshold == 7.0
-    assert default_config.processing.profile_settings["tech-blog"].topic_dedup is False
-    assert default_config.digest.profile_order == [
-        "tech-news",
-        "tech-blog",
-        "finance-news",
-    ]
+
+
+def test_wizard_profile_defaults_match_example():
+    path = Path(__file__).resolve().parents[1] / "data/config.example.json"
+    example = Config.model_validate_json(path.read_text(encoding="utf-8"))
+    default_config = wizard.build_config(example.ai, [])
+    settings = default_config.processing.profile_settings
+    assert settings == example.processing.profile_settings
+    assert default_config.digest.profile_order == example.digest.profile_order
+    for name in ("tech-news", "finance-news", "ai-creator", "flightsim-news"):
+        assert settings[name].threshold == 7.0
+    assert settings["tech-blog"].threshold == 4.0
+    assert settings["tech-blog"].topic_dedup is False
 
 
 def test_merge_keeps_distinct_trending_charts():
@@ -291,15 +321,10 @@ def test_data_dir_and_config_flags_are_forwarded_to_storage_and_presets(monkeypa
     data_dir.mkdir()
     (data_dir / "presets.json").touch()
     config_path = tmp_path / "custom" / "horizon.json"
-    storage_calls = []
     load_presets_calls = []
 
-    class RecordingStorage:
-        def __init__(self, data_dir, config_path):
-            storage_calls.append({"data_dir": data_dir, "config_path": config_path})
-
     _prepare_main(monkeypatch, load_presets_calls)
-    monkeypatch.setattr(wizard, "StorageManager", RecordingStorage)
+    storage = _mock_empty_storage(monkeypatch)
     monkeypatch.setattr(
         "sys.argv",
         ["horizon-wizard", "--data-dir", str(data_dir), "--config", str(config_path)],
@@ -308,28 +333,28 @@ def test_data_dir_and_config_flags_are_forwarded_to_storage_and_presets(monkeypa
     with pytest.raises(_StopWizard):
         wizard.main()
 
-    assert storage_calls == [{"data_dir": str(data_dir), "config_path": str(config_path)}]
+    storage.assert_called_once_with(data_dir=str(data_dir), config_path=str(config_path))
     assert load_presets_calls == [
         {"presets_path": str(data_dir / "presets.json"), "prefer_api": True}
     ]
 
 
+def _mock_empty_storage(monkeypatch):
+    storage = Mock()
+    storage.return_value.load_config.side_effect = FileNotFoundError
+    monkeypatch.setattr(wizard, "StorageManager", storage)
+    return storage
+
 def test_data_dir_and_config_default_to_data_directory(monkeypatch):
-    storage_calls = []
     load_presets_calls = []
-
-    class RecordingStorage:
-        def __init__(self, data_dir, config_path):
-            storage_calls.append({"data_dir": data_dir, "config_path": config_path})
-
     _prepare_main(monkeypatch, load_presets_calls)
-    monkeypatch.setattr(wizard, "StorageManager", RecordingStorage)
+    storage = _mock_empty_storage(monkeypatch)
     monkeypatch.setattr("sys.argv", ["horizon-wizard"])
 
     with pytest.raises(_StopWizard):
         wizard.main()
 
-    assert storage_calls == [{"data_dir": "data", "config_path": None}]
+    storage.assert_called_once_with(data_dir="data", config_path=None)
     assert load_presets_calls == [
         {"presets_path": str(Path("data") / "presets.json"), "prefer_api": True}
     ]
@@ -338,12 +363,8 @@ def test_data_dir_and_config_default_to_data_directory(monkeypatch):
 def test_missing_custom_presets_falls_back_to_bundled_file(monkeypatch, tmp_path):
     load_presets_calls = []
 
-    class RecordingStorage:
-        def __init__(self, data_dir, config_path):
-            pass
-
     _prepare_main(monkeypatch, load_presets_calls)
-    monkeypatch.setattr(wizard, "StorageManager", RecordingStorage)
+    _mock_empty_storage(monkeypatch)
     monkeypatch.setattr(
         "sys.argv", ["horizon-wizard", "--data-dir", str(tmp_path / "state")]
     )
@@ -360,12 +381,8 @@ def test_log_level_flag_is_forwarded_to_configure_logging(monkeypatch):
     logging_calls = []
     load_presets_calls = []
 
-    class RecordingStorage:
-        def __init__(self, data_dir, config_path):
-            pass
-
     _prepare_main(monkeypatch, load_presets_calls)
-    monkeypatch.setattr(wizard, "StorageManager", RecordingStorage)
+    _mock_empty_storage(monkeypatch)
     monkeypatch.setattr(
         wizard,
         "configure_logging",
@@ -396,6 +413,7 @@ def test_wizard_saves_hackernews_setting(monkeypatch, tmp_path, previous, merge,
         storage.save_config(Config(ai=ai, sources={"hackernews": {"enabled": previous}}))
 
     monkeypatch.setattr("sys.argv", ["horizon-wizard", "--data-dir", str(tmp_path)])
+    monkeypatch.setattr(wizard, "load_dotenv", lambda: None)
     monkeypatch.setattr(wizard, "configure_logging", lambda *args, **kwargs: None)
     monkeypatch.setattr(wizard, "configure_ai", lambda: ai)
     monkeypatch.setattr(wizard, "get_interests", lambda: "test")
@@ -407,3 +425,43 @@ def test_wizard_saves_hackernews_setting(monkeypatch, tmp_path, previous, merge,
     wizard.main()
 
     assert storage.load_config().sources.hackernews.enabled is expected
+
+
+@pytest.mark.parametrize("name, content, message", [
+    ("config.json", b"{broken", "Fix or move"),
+    ("config.json", b'{"version": "1.0", "ai": {}}', "Fix or move"),
+    (".env", "KEY=x".encode("utf-16"), "Cannot read .env"),
+])
+def test_wizard_rejects_invalid_files_before_prompting(monkeypatch, tmp_path, capsys, name, content, message):
+    path = tmp_path / name
+    path.write_bytes(content)
+    monkeypatch.setattr("sys.argv", ["horizon-wizard", "--data-dir", str(tmp_path)])
+    monkeypatch.setattr(wizard, "load_dotenv", lambda: load_dotenv(tmp_path / ".env"))
+    monkeypatch.setattr(wizard, "configure_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(wizard, "configure_ai", lambda: pytest.fail("The wizard asked a question"))
+    monkeypatch.setattr(wizard, "console", Console(stderr=True))
+
+    with pytest.raises(SystemExit) as error:
+        wizard.main()
+
+    assert error.value.code == 1
+    assert message in capsys.readouterr().err
+    assert path.read_bytes() == content
+
+
+def test_wizard_accepts_a_config_with_a_url_from_the_env_file(monkeypatch, tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "ai": {"provider": "ollama", "model": "test", "api_key_env": ""},
+        "sources": {"rss": [{"name": "Private", "url": "${TEST_FEED_URL}"}]},
+    }))
+    load_presets_calls = []
+    _prepare_main(monkeypatch, load_presets_calls)
+    monkeypatch.setattr(
+        wizard, "load_dotenv", lambda: monkeypatch.setenv("TEST_FEED_URL", "https://example.com/feed")
+    )
+    monkeypatch.setattr("sys.argv", ["horizon-wizard", "--data-dir", str(tmp_path)])
+
+    with pytest.raises(_StopWizard):
+        wizard.main()
+
+    assert len(load_presets_calls) == 1

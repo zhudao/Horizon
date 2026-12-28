@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -10,8 +10,7 @@ import pytest
 from src.models import GDELTConfig
 from src.scrapers.gdelt import GDELTScraper
 
-
-SINCE = datetime(2026, 6, 27, 8, 30, 0, tzinfo=timezone.utc)
+SINCE = datetime(2026, 6, 27, 8, 30, 0, tzinfo=UTC)
 
 
 def _mock_client(payload: dict | None = None) -> AsyncMock:
@@ -97,7 +96,7 @@ def test_parses_articles_into_content_items() -> None:
     first = items[0]
     assert str(first.url) == "https://example.com/ai-1"
     assert first.title == "AI breakthrough one"
-    assert first.published_at == datetime(2026, 6, 28, 12, 0, 0, tzinfo=timezone.utc)
+    assert first.published_at == datetime(2026, 6, 28, 12, 0, 0, tzinfo=UTC)
     assert first.metadata["domain"] == "example.com"
     assert first.metadata["sourcecountry"] == "United States"
     assert first.id.startswith("gdelt:article:")
@@ -161,16 +160,17 @@ def test_bad_article_is_skipped_not_crashing() -> None:
     assert str(items[0].url) == "https://example.com/good"
 
 
-def test_non_json_body_returns_empty() -> None:
-    response = MagicMock()
-    response.json.side_effect = ValueError("no json")
-    response.raise_for_status.return_value = None
+def test_plain_text_error_is_shown_to_the_user() -> None:
+    message = "Queries containing OR'd terms must be surrounded by ()."
+    response = httpx.Response(200, text=f"\x1b{message}\n", request=httpx.Request("GET", "https://example.com"))
     client = AsyncMock()
     client.get.return_value = response
-    config = GDELTConfig(enabled=True, query="ai")
-    scraper = GDELTScraper(config, client)
+    scraper = GDELTScraper(GDELTConfig(enabled=True, query="ai OR robots"), client)
 
-    assert asyncio.run(scraper.fetch(SINCE)).items == []
+    result = asyncio.run(scraper.fetch(SINCE))
+
+    assert result.items == []
+    assert f"GDELT returned no JSON: {message}" in result.failures["articles"]
 
 
 def test_non_string_article_fields_do_not_discard_valid_siblings() -> None:
@@ -185,3 +185,39 @@ def test_non_string_article_fields_do_not_discard_valid_siblings() -> None:
     result = asyncio.run(scraper.fetch(SINCE))
     assert result.status == "success"
     assert [item.title for item in result.items] == [good["title"]]
+
+
+@pytest.mark.parametrize("status, delay, final_status, attempts", [
+    (429, "7", 200, 2),
+    (429, "7", 429, 2),
+    (429, "61", 429, 1),
+    (500, "7", 500, 1),
+], ids=["recovered", "still-limited", "over-budget", "server-error"])
+def test_retry_only_once_within_budget(monkeypatch, status, delay, final_status, attempts):
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(status, headers={"Retry-After": delay})
+        return httpx.Response(final_status, json=_articles_payload())
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await GDELTScraper(GDELTConfig(enabled=True, query="ai"), client).fetch(SINCE)
+
+    result = asyncio.run(run())
+    assert len(requests) == attempts
+    if attempts == 2:
+        assert requests[0].url == requests[1].url
+        sleep.assert_awaited_once_with(float(delay))
+    else:
+        sleep.assert_not_awaited()
+    if final_status == 200:
+        assert result.status == "success" and len(result.items) == 2
+    else:
+        assert result.status == "failure" and not result.items
+        assert str(final_status) in result.failures["articles"]

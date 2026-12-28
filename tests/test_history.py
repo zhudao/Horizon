@@ -67,6 +67,24 @@ def test_search_reads_current_renderer_and_does_not_index_background(tmp_path):
     assert search(tool, "Zephyr") == []
 
 
+def test_history_skips_google_news_source_line_without_summary(tmp_path):
+    item = ContentItem(
+        id="google_news:article:atlas",
+        source_type=SourceType.GOOGLE_NEWS,
+        title="Atlas preview",
+        url="https://example.com/atlas",
+        author="Zephyr",
+        published_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+    )
+    digest = asyncio.run(DailySummarizer().generate_summary([item], "2026-04-01", 1))
+    (tmp_path / "horizon-2026-04-01-en.md").write_text(digest, encoding="utf-8")
+    tool = HistorySearchTool(tmp_path)
+
+    assert search(tool, "Zephyr") == []
+    [result] = search(tool, "Atlas")
+    assert result["text"].endswith("Archived summary: Atlas preview")
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -116,8 +134,13 @@ def test_legacy_headings_and_chinese_search(tmp_path, level):
         ("Cafe\u0301", "News", "Café", "Cafe"),
         ("München", "News", "Mu\u0308nchen", "Munchen"),
         ("한글", "News", "\u1112\u1161\u11ab\u1100\u1173\u11af", "한국"),
+        ("أول هاتف مطوَّر محليًا", "News", "مطور", "محل"),
+        ("هاتف مطور محليا", "News", "محليًا", "محل"),
     ],
-    ids=["ru", "ar", "ar-latin-name", "ja", "ja-one-kanji", "ko", "de", "fr-nfd", "de-nfd", "ko-nfd"],
+    ids=[
+        "ru", "ar", "ar-latin-name", "ja", "ja-one-kanji", "ko", "de", "fr-nfd", "de-nfd", "ko-nfd",
+        "ar-marks-in-digest", "ar-marks-in-query",
+    ],
 )
 def test_search_in_other_languages(tmp_path, title, summary, query, unrelated):
     (tmp_path / "horizon-2026-04-01.md").write_text(story(title, summary), encoding="utf-8")

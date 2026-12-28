@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 from urllib.parse import urljoin
 
@@ -13,15 +12,18 @@ import httpx
 from pydantic import ValidationError
 
 from .. import __version__
+from ..common.datetime import ensure_utc, parse_timestamp
+from ..common.links import http_link
+from ..common.retry import retry_after_seconds
 from ..models import (
     BlueskyConfig,
     BlueskyKeywordConfig,
     BlueskyUserConfig,
     ContentItem,
     SourceType,
-    profile_route_key,
 )
-from .base import BaseScraper, FetchResult, retry_after_seconds
+from .base import BaseScraper, FetchResult
+from .social import FeedRequest, card_text, collect_feeds, count_or_zero, post_title
 
 logger = logging.getLogger(__name__)
 
@@ -48,35 +50,19 @@ class BlueskyScraper(BaseScraper):
         self.bluesky_config = config
 
     async def fetch(self, since: datetime) -> FetchResult:
-        result = FetchResult()
         if not self.bluesky_config.enabled:
-            return result
+            return FetchResult()
 
-        since = self._ensure_utc(since)
-        targets: list[tuple[str, Target]] = [
-            (cfg.handle, cfg) for cfg in self.bluesky_config.users if cfg.enabled and cfg.handle
+        since = ensure_utc(since)
+        targets: list[FeedRequest] = [
+            (user.handle, self._fetch_target(user, since))
+            for user in self.bluesky_config.users if user.enabled and user.handle
         ]
         targets.extend(
-            (f"search:{cfg.query.strip()}", cfg)
-            for cfg in self.bluesky_config.keywords
-            if cfg.enabled and cfg.query.strip()
+            (f"search:{keyword.query.strip()}", self._fetch_target(keyword, since))
+            for keyword in self.bluesky_config.keywords if keyword.enabled and keyword.query.strip()
         )
-        # Keep configuration order, not response timing, when two targets match.
-        pages = await asyncio.gather(
-            *(self._fetch_target(cfg, since) for _, cfg in targets), return_exceptions=True
-        )
-        unique = {}
-        for (name, _), page in zip(targets, pages, strict=True):
-            if isinstance(page, Exception):
-                result.fail(name, page)
-                continue
-            if isinstance(page, BaseException):
-                raise page
-            result.successful += 1
-            for item in page:
-                unique.setdefault((item.id, profile_route_key(item.profile)), item)
-        result.items = list(unique.values())
-        return result
+        return await collect_feeds(targets)
 
     async def _fetch_target(self, cfg: Target, since: datetime) -> list[ContentItem]:
         if cfg.fetch_limit <= 0:
@@ -136,11 +122,11 @@ class BlueskyScraper(BaseScraper):
         if not rkey:
             return None
 
-        published_at = self._parse_datetime(record.get("createdAt") or post.get("indexedAt"))
+        published_at = parse_timestamp(record.get("createdAt") or post.get("indexedAt"))
         if published_at is None or published_at < since:
             return None
 
-        likes = self._as_int(post.get("likeCount"))
+        likes = count_or_zero(post.get("likeCount"))
         if likes < cfg.min_likes:
             return None
 
@@ -150,24 +136,26 @@ class BlueskyScraper(BaseScraper):
         if not handle:
             handle = str(author.get("did") or "unknown").strip() or "unknown"
 
-        text = str(record.get("text") or "").strip()
+        raw_text = str(record.get("text") or "").strip()
         embed = post.get("embed") if isinstance(post.get("embed"), dict) else record.get("embed")
         external = self._external_embed(embed) or {}
+        card_url = str(external.get("uri") or "").strip()
+        text = self._append_missing_links(raw_text, record.get("facets"), card_url)
         quoted = self._quoted_text(embed)
         external_title = str(external.get("title") or "").strip()
-        title = self._make_title(text, fallback=external_title or quoted)
+        title = post_title(raw_text, fallback=external_title or quoted or "")
         if not title:
             return None
 
-        content = self._build_content(text, external, quoted)
+        content = "\n\n".join(filter(None, (text, card_text(external, card_url), quoted)))
         url = f"{POST_URL_BASE}/profile/{handle}/post/{rkey}"
         metadata = {
             "handle": handle,
             "display_name": display_name,
             "likes": likes,
-            "reposts": self._as_int(post.get("repostCount")),
-            "replies": self._as_int(post.get("replyCount")),
-            "external_url": str(external.get("uri") or "").strip() or None,
+            "reposts": count_or_zero(post.get("repostCount")),
+            "replies": count_or_zero(post.get("replyCount")),
+            "external_url": card_url or None,
         }
         if isinstance(cfg, BlueskyKeywordConfig):
             metadata["query"] = cfg.query.strip()
@@ -194,7 +182,7 @@ class BlueskyScraper(BaseScraper):
         response = await self.client.get(url, params=params, headers=headers, follow_redirects=True)
         if response.status_code == 429:
             retry_after = min(retry_after_seconds(response.headers.get("Retry-After")), MAX_RETRY_AFTER_SEC)
-            logger.warning("Bluesky rate limited, retrying after %ds", retry_after)
+            logger.warning("Bluesky rate limited, retrying after %gs", retry_after)
             await asyncio.sleep(retry_after)
             response = await self.client.get(url, params=params, headers=headers, follow_redirects=True)
         response.raise_for_status()
@@ -227,61 +215,35 @@ class BlueskyScraper(BaseScraper):
         if not isinstance(value, dict):
             value = view.get("record")
         if isinstance(value, dict):
-            text = str(value.get("text") or "").strip()
+            text = BlueskyScraper._append_missing_links(
+                str(value.get("text") or "").strip(), value.get("facets")
+            )
             return text or None
         return None
 
     @staticmethod
-    def _build_content(text: str, external: dict | None, quoted: str | None) -> str | None:
-        parts: list[str] = []
-        if text:
-            parts.append(text)
-        if external:
-            embed_parts = [
-                str(external.get("title") or "").strip(),
-                str(external.get("description") or "").strip(),
-                str(external.get("uri") or "").strip(),
-            ]
-            embed_text = "\n".join(part for part in embed_parts if part)
-            if embed_text:
-                parts.append(embed_text)
-        if quoted:
-            parts.append(quoted)
-        return "\n\n".join(parts) or None
-
-    @staticmethod
-    def _make_title(text: str, fallback: str = "") -> str:
-        body = (text or "").strip()
-        if not body:
-            first_fallback = (fallback or "").strip().split("\n", 1)[0].strip()
-            return first_fallback
-        first_line = body.split("\n", 1)[0].strip()
-        if len(first_line) <= 80:
-            return first_line
-        match = re.search(r"[.!?。！？]", first_line[:80])
-        if match:
-            return first_line[: match.end()]
-        return first_line[:80]
-
-    @staticmethod
-    def _as_int(value: Any, default: int = 0) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
-    def _parse_datetime(value: Any) -> datetime | None:
-        if not isinstance(value, str) or not value.strip():
-            return None
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-        return BlueskyScraper._ensure_utc(parsed)
-
-    @staticmethod
-    def _ensure_utc(moment: datetime) -> datetime:
-        if moment.tzinfo is None:
-            return moment.replace(tzinfo=UTC)
-        return moment.astimezone(UTC)
+    def _append_missing_links(text: str, facets: Any, card_url: str = "") -> str:
+        """Keep link labels intact and append URLs missing from the text and card."""
+        if not isinstance(facets, list):
+            return text
+        seen = {card_url}
+        missing: list[str] = []
+        for facet in facets:
+            if not isinstance(facet, dict):
+                continue
+            features = facet.get("features")
+            if not isinstance(features, list):
+                continue
+            for feature in features:
+                if not isinstance(feature, dict):
+                    continue
+                if not str(feature.get("$type") or "").endswith("#link"):
+                    continue
+                uri = http_link(feature.get("uri"))
+                if not uri or any(char.isspace() for char in uri):
+                    continue
+                if uri in seen or uri in text:
+                    continue
+                seen.add(uri)
+                missing.append(uri)
+        return "\n".join(filter(None, [text, *missing]))

@@ -1,10 +1,12 @@
 """AI client abstraction supporting multiple providers."""
 
+import asyncio
 import os
 import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 import httpx
+import aiohttp
 from openai import (
     APIConnectionError as OpenAIConnectionError,
     APIStatusError as OpenAIStatusError,
@@ -29,6 +31,7 @@ from .errors import AIProviderUnavailableError
 logger = logging.getLogger(__name__)
 
 
+_GEMINI_TIMEOUT_SECONDS = 600
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_PREFIXES = (
     "sk-",
@@ -136,10 +139,20 @@ def _chat_extra_body(extra_body: dict, include_temperature: bool, use_max_comple
     return body
 
 
-def _chat_response_text(response: Any) -> str:
+def _warn_if_cut_off(stop_reason: Any, model: str, max_tokens: int) -> None:
+    if stop_reason in ("length", "max_tokens", types.FinishReason.MAX_TOKENS):
+        logger.warning(
+            "Response from %s was truncated at %d tokens. Consider increasing ai.max_tokens.",
+            model, max_tokens,
+        )
+
+
+def _chat_response_text(response: Any, model: str, max_tokens: int) -> str:
     if not response.choices:
         return ""
-    return response.choices[0].message.content or ""
+    choice = response.choices[0]
+    _warn_if_cut_off(getattr(choice, "finish_reason", None), model, max_tokens)
+    return choice.message.content or ""
 
 
 class AIClient(ABC):
@@ -180,7 +193,7 @@ class AnthropicClient(AIClient):
 
         api_key = _resolve_api_key(config)
 
-        kwargs = {"api_key": api_key}
+        kwargs = {"api_key": api_key, "timeout": httpx.Timeout(600.0, connect=10.0)}
         if config.base_url:
             kwargs["base_url"] = config.base_url
 
@@ -231,6 +244,7 @@ class AnthropicClient(AIClient):
             self._supports_temperature = False
             extra_body.pop("temperature")
             message = await self.client.messages.create(**request_kwargs)
+        _warn_if_cut_off(getattr(message, "stop_reason", None), self.model, max_tokens)
         usage = getattr(message, "usage", None)
         if usage is not None:
             record_usage(
@@ -326,7 +340,7 @@ class _OpenAIChatClient(AIClient):
                 input_tokens=getattr(usage, "prompt_tokens", 0),
                 output_tokens=getattr(usage, "completion_tokens", 0),
             )
-        return _chat_response_text(response)
+        return _chat_response_text(response, self.model, max_tokens)
 
     async def _do_request(
         self,
@@ -434,7 +448,8 @@ class GeminiClient(AIClient):
 
         api_key = _resolve_api_key(config)
 
-        self.client = genai.Client(api_key=api_key)
+        base_url = (config.base_url or "").strip() or None
+        self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(base_url=base_url))
         self.model = config.model
         self.temperature = config.temperature
         self.max_tokens = config.max_tokens
@@ -460,7 +475,7 @@ class GeminiClient(AIClient):
         temperature = self.temperature if temperature is None else temperature
         max_tokens = self.max_tokens if max_tokens is None else max_tokens
 
-        response = await self.client.aio.models.generate_content(
+        request = self.client.aio.models.generate_content(
             model=self.model,
             contents=user,
             config=types.GenerateContentConfig(
@@ -470,13 +485,20 @@ class GeminiClient(AIClient):
                 response_mime_type="application/json"
             )
         )
+        try:
+            response = await asyncio.wait_for(request, _GEMINI_TIMEOUT_SECONDS)
+        except TimeoutError:
+            raise httpx.ReadTimeout(f"Gemini did not answer within {_GEMINI_TIMEOUT_SECONDS} seconds") from None
         usage = getattr(response, "usage_metadata", None)
+        candidates = getattr(response, "candidates", None)
+        if candidates:
+            _warn_if_cut_off(candidates[0].finish_reason, self.model, max_tokens)
         if usage is not None:
             total = getattr(usage, "total_token_count", 0) or 0
             prompt = getattr(usage, "prompt_token_count", 0) or 0
             completion = max(0, total - prompt)
             record_usage("gemini", input_tokens=prompt, output_tokens=completion)
-        return response.text
+        return response.text or ""
 
 
 class LiteLLMClient(AIClient):
@@ -560,7 +582,7 @@ class LiteLLMClient(AIClient):
                 input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
                 output_tokens=getattr(usage, "completion_tokens", 0) or 0,
             )
-        return _chat_response_text(response)
+        return _chat_response_text(response, self.model, max_tokens)
 
     async def _do_request(self, system: str, user: str, temperature: float, max_tokens: int):
         request_kwargs: Dict[str, Any] = {
@@ -689,6 +711,9 @@ class ChainedAIClient(AIClient):
         """Determine if an error warrants fallback to the next provider."""
         if isinstance(exc, AIProviderUnavailableError):
             return False
+        # Do not infer a transport failure from an HTTP response or its message.
+        if isinstance(exc, aiohttp.ClientError):
+            return isinstance(exc, aiohttp.ClientConnectionError)
         if isinstance(
             exc,
             (OpenAIConnectionError, AnthropicConnectionError, httpx.RequestError),
