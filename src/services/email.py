@@ -4,7 +4,6 @@ import email
 import html
 import imaplib
 import logging
-import os
 import re
 import smtplib
 import ssl
@@ -21,6 +20,7 @@ except ImportError:
 
 from rich.console import Console
 
+from ..common.environment import getenv
 from ..ai.localization import is_rtl
 from ..ai.markdown_utils import MARKDOWN_BACKSLASH_RE, clean_app_summary_markdown
 from ..models import EmailConfig
@@ -114,7 +114,7 @@ class EmailManager:
 
     def __init__(self, config: EmailConfig, console=None):
         self.config = config
-        self.pwd = os.getenv(self.config.password_env)
+        self.pwd = getenv(self.config.password_env)
         self.console = console if console is not None else Console(stderr=True)
 
         if not self.pwd and self.config.enabled:
@@ -132,12 +132,10 @@ class EmailManager:
             return
 
         mail = None
-        mailbox_selected = False
         try:
             mail = imaplib.IMAP4_SSL(self.config.imap_server, self.config.imap_port)
             mail.login(self.config.email_address, self.pwd)
-            status, _ = mail.select("INBOX")
-            mailbox_selected = status == "OK"
+            mail.select("INBOX")
 
             # SUBJECT matches substrings, so finish both searches before RFC822 marks mail seen.
             message_ids: set[bytes] = set()
@@ -191,13 +189,7 @@ class EmailManager:
             logger.error(f"Error checking subscriptions: {e}")
         finally:
             if mail is not None:
-                if mailbox_selected:
-                    try:
-                        mail.close()
-                    except Exception as e:
-                        logger.debug(
-                            "Could not close IMAP mailbox (%s)", type(e).__name__
-                        )
+                # Log out directly. IMAP CLOSE expunges mail marked \Deleted by other clients.
                 try:
                     mail.logout()
                 except Exception as e:
@@ -230,8 +222,10 @@ class EmailManager:
         if not self.config.enabled or not subscribers:
             return 0
 
-        cleaned_summary = clean_app_summary_markdown(summary_md)
-        safe_summary = _prepare_email_markdown(cleaned_summary)
+        plain_summary = clean_app_summary_markdown(summary_md)
+        safe_summary = _prepare_email_markdown(
+            clean_app_summary_markdown(summary_md, html_entities=True)
+        )
         html_content = (
             _render_email_markdown(safe_summary)
             if markdown
@@ -290,7 +284,7 @@ class EmailManager:
                     )
                     msg["To"] = subscriber
 
-                    text_part = MIMEText(cleaned_summary, "plain")
+                    text_part = MIMEText(plain_summary, "plain")
                     html_part = MIMEText(html_body, "html")
 
                     msg.attach(text_part)

@@ -271,6 +271,19 @@ class AIModelConfig(BaseModel):
         return self
 
 
+def locale_key(language: str) -> str:
+    """Normalize lookup keys without changing configured output filenames."""
+    return language.replace("_", "-").casefold()
+
+
+def language_allowed(language: str, languages: Optional[List[str]]) -> bool:
+    """Match whole output tags without changing the configured spelling."""
+    if not languages:
+        return True
+    key = locale_key(language)
+    return any(locale_key(tag) == key for tag in languages)
+
+
 class AISettings(BaseModel):
     temperature: float = 0.3
     max_tokens: int = 4096
@@ -287,7 +300,7 @@ class AISettings(BaseModel):
         invalid = [language for language in languages if not language_tag.fullmatch(language)]
         if invalid:
             raise ValueError(f"invalid language code: {invalid[0]!r}")
-        language_keys = [language.replace("_", "-").casefold() for language in languages]
+        language_keys = [locale_key(language) for language in languages]
         if len(language_keys) != len(set(language_keys)):
             raise ValueError("output languages must be unique")
         return languages
@@ -424,7 +437,7 @@ class RedditSubredditConfig(BaseModel):
     time_filter: str = (
         "day"  # hour, day, week, month, year, all (only for top/controversial)
     )
-    fetch_limit: int = 25
+    fetch_limit: int = Field(default=25, gt=0)
     min_score: int = 10
     category: Optional[str] = None
     profile: ProfileRoute = None
@@ -436,7 +449,7 @@ class RedditUserConfig(BaseModel):
     username: str  # without u/ prefix
     enabled: bool = True
     sort: str = "new"
-    fetch_limit: int = 10
+    fetch_limit: int = Field(default=10, gt=0)
     category: Optional[str] = None
     profile: ProfileRoute = None
 
@@ -627,7 +640,7 @@ class TwitterConfig(BaseModel):
     mode: Literal["apify", "playwright"] = "apify"
     users: List[str] = Field(default_factory=list)
     keywords: List[str] = Field(default_factory=list)
-    fetch_limit: int = 10
+    fetch_limit: int = Field(default=10, gt=0)
     category: Optional[str] = None
     profile: ProfileRoute = None
     fetch_reply_text: bool = False
@@ -653,7 +666,7 @@ class OpenBBWatchlist(BaseModel):
     symbols: List[str] = Field(default_factory=list)
     enabled: bool = True
     provider: str = "yfinance"
-    fetch_limit: int = 20
+    fetch_limit: int = Field(default=20, gt=0)
     category: Optional[str] = None
     profile: ProfileRoute = None
 
@@ -815,18 +828,31 @@ class WeChatConfig(BaseModel):
 class EmailConfig(BaseModel):
     """Email configuration for updates/subscriptions."""
 
-    imap_server: str
+    imap_server: str = ""
     imap_port: int = 993
     imap_enabled: bool = True
-    smtp_server: str
+    smtp_server: str = ""
     smtp_port: int = 465
     smtp_username: Optional[str] = None
-    email_address: str
+    email_address: str = ""
     password_env: str = "EMAIL_PASSWORD"
     sender_name: str = "Horizon Daily"
     subscribe_keyword: str = "SUBSCRIBE"
     unsubscribe_keyword: str = "UNSUBSCRIBE"
     enabled: bool = False
+
+    @model_validator(mode="after")
+    def validate_enabled_settings(self) -> "EmailConfig":
+        if not self.enabled:
+            return self
+
+        required = ["smtp_server", "email_address"]
+        if self.imap_enabled:
+            required.append("imap_server")
+        missing = [field for field in required if not getattr(self, field).strip()]
+        if missing:
+            raise ValueError(f"Required when email is enabled: {', '.join(missing)}")
+        return self
 
 
 class CategoryGroupConfig(BaseModel):

@@ -16,8 +16,32 @@ from .prompting.analysis import analysis_system_prompt, analysis_user_prompt
 from .utils import gather_ai_tasks, parse_json_response
 from .errors import AIProviderUnavailableError
 from ..models import ContentAnalysis, ContentItem
-from ..processing.content import render_comments, select_content
+from ..processing.content import github_stargazers, render_comments, select_content
 from ..processing.profiles import ProfileRegistry
+
+
+def _engagement(meta: dict) -> str:
+    """Translate platform counters into prompt text without changing stored metadata."""
+    parts = []
+    if meta.get("score"):
+        parts.append(f"score: {meta['score']}")
+    for key, label in (
+        ("descendants", "comments"),
+        ("favorite_count", "likes"),
+        ("retweet_count", "retweets"),
+        ("reply_count", "replies"),
+        ("view_count", "views"),
+        ("likes", "likes"),
+        ("reposts", "reposts"),
+        ("favourites", "favourites"),
+        ("reblogs", "boosts"),
+        ("replies", "replies"),
+    ):
+        if count := meta.get(key):
+            parts.append(f"{count} {label}")
+    if meta.get("upvote_ratio"):
+        parts.append(f"upvote ratio: {meta['upvote_ratio']:.0%}")
+    return ", ".join(parts)
 
 
 class ContentAnalyzer:
@@ -119,27 +143,15 @@ class ContentAnalyzer:
             )
 
         meta = item.metadata
-        engagement_items = []
-        if meta.get("score"):
-            engagement_items.append(f"score: {meta['score']}")
-        if meta.get("descendants"):
-            engagement_items.append(f"{meta['descendants']} comments")
-        if meta.get("favorite_count"):
-            engagement_items.append(f"{meta['favorite_count']} likes")
-        if meta.get("retweet_count"):
-            engagement_items.append(f"{meta['retweet_count']} retweets")
-        if meta.get("reply_count"):
-            engagement_items.append(f"{meta['reply_count']} replies")
-        if meta.get("view_count"):
-            engagement_items.append(f"{meta['view_count']} views")
-        if meta.get("upvote_ratio"):
-            engagement_items.append(f"upvote ratio: {meta['upvote_ratio']:.0%}")
-        if engagement_items:
-            discussion_parts.append(f"Engagement: {', '.join(engagement_items)}")
+        if engagement := _engagement(meta):
+            discussion_parts.append(f"Engagement: {engagement}")
         if meta.get("discussion_url"):
             discussion_parts.append(f"Discussion: {meta['discussion_url']}")
         if meta.get("community_note"):
             discussion_parts.append(f"Community Note: {meta['community_note']}")
+        tracked = len(github_stargazers(item))
+        if tracked > 1:
+            discussion_parts.append(f"Tracked users who starred this repo: {tracked}")
 
         discussion_section = "\n".join(discussion_parts) if discussion_parts else ""
 

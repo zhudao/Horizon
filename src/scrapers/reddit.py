@@ -1,12 +1,10 @@
 """Reddit scraper implementation."""
 
 import asyncio
-import calendar
 import io
 import logging
 import re
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any, List, Optional, cast
 from urllib.parse import urljoin, urlsplit
 
@@ -16,9 +14,8 @@ from bs4 import BeautifulSoup
 from pydantic import HttpUrl
 
 from .base import BaseScraper, FetchResult
-from .feed import validate_feed
+from .feed import parse_feed_date, validate_feed
 from ..common.html import feed_field
-from ..common.retry import retry_delay_within_budget
 from ..models import (
     Comment,
     ContentItem,
@@ -145,8 +142,8 @@ class RedditScraper(BaseScraper):
 
         response = await self._get_with_retry(
             rss_url,
-            params,
-            {
+            params=params,
+            headers={
                 **REDDIT_HEADERS,
                 "Accept": "application/atom+xml,application/xml,text/xml,*/*",
             },
@@ -158,7 +155,7 @@ class RedditScraper(BaseScraper):
             raise RedditBlockedError("invalid feed")
         items = []
         for entry in feed.entries[: cfg.fetch_limit]:
-            published_at = self._parse_rss_date(entry)
+            published_at = parse_feed_date(entry)
             if not published_at or published_at < since:
                 continue
 
@@ -235,8 +232,9 @@ class RedditScraper(BaseScraper):
         if cfg.sort in ("top", "controversial"):
             params["t"] = cfg.time_filter
 
-        response = await self.client.get(
-            url, params=params, follow_redirects=True,
+        response = await self._get_with_retry(
+            url,
+            params=params,
             headers={**REDDIT_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
         )
         _check_listing(response)
@@ -391,8 +389,8 @@ class RedditScraper(BaseScraper):
         }
         response = await self._get_with_retry(
             url,
-            params,
-            {**REDDIT_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
+            params=params,
+            headers={**REDDIT_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
         )
         _check_listing(response)
 
@@ -457,24 +455,6 @@ class RedditScraper(BaseScraper):
     @staticmethod
     async def _empty_comments() -> List[dict]:
         return []
-
-    @staticmethod
-    def _parse_rss_date(entry: dict) -> Optional[datetime]:
-        for field in ["published", "updated", "created"]:
-            parsed_field = f"{field}_parsed"
-            if parsed_field in entry and entry[parsed_field]:
-                return datetime.fromtimestamp(
-                    calendar.timegm(entry[parsed_field]), tz=timezone.utc
-                )
-            if field in entry:
-                try:
-                    parsed = parsedate_to_datetime(entry[field])
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    return parsed
-                except Exception:
-                    continue
-        return None
 
     async def _fetch_comments(self, subreddit: str, post_id: str) -> List[dict]:
         fetch_limit = self.reddit_config.fetch_comments
@@ -623,31 +603,15 @@ class RedditScraper(BaseScraper):
             )
         return parsed
 
-    async def _get_with_retry(
-        self, url: str, params: dict, headers: dict
-    ) -> httpx.Response:
-        """GET a Reddit URL, retrying once after Retry-After on HTTP 429."""
-        response = await self.client.get(
-            url, params=params, headers=headers, follow_redirects=True,
-        )
-        if response.status_code == 429:
-            retry_after = retry_delay_within_budget(response.headers.get("Retry-After"))
-            if retry_after is None:
-                logger.warning("Reddit requested more than 60s of backoff; skipping retry")
-                return response
-            logger.warning("Reddit rate limited, retrying after %gs", retry_after)
-            await asyncio.sleep(retry_after)
-            response = await self.client.get(
-                url, params=params, headers=headers, follow_redirects=True,
-            )
-        return response
-
     async def _reddit_get(self, url: str, params: dict) -> Optional[Any]:
-        response = await self._get_with_retry(url, params, REDDIT_HEADERS)
+        response = await self._get_with_retry(url, params=params, headers=REDDIT_HEADERS)
         if response.status_code == 403 and "/comments/" in url:
             logger.info("Reddit blocked comments request for %s; continuing without comments", url)
             return None
         if response.status_code == 403:
             raise RedditBlockedError("HTTP 403")
         _check_listing(response)
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise RedditBlockedError("invalid JSON response") from exc

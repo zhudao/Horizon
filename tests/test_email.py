@@ -6,6 +6,8 @@ from email.policy import default
 from unittest.mock import Mock, call
 
 import pytest
+from bs4 import BeautifulSoup
+from pydantic import ValidationError
 
 from src.models import EmailConfig
 from src.services.email import EmailManager
@@ -69,19 +71,56 @@ def _email_config(**overrides):
     return EmailConfig(**data)
 
 
-def test_send_daily_summary_uses_smtp_username_when_configured(monkeypatch):
+def test_email_config_allows_disabled_email_without_server_settings():
+    assert EmailConfig(enabled=False).enabled is False
+    assert EmailConfig().enabled is False
+
+
+def test_send_only_email_does_not_require_imap():
+    config = EmailConfig(
+        enabled=True,
+        imap_enabled=False,
+        smtp_server="smtp.example.com",
+        email_address="noreply@example.com",
+    )
+    assert config.imap_server == ""
+    with pytest.raises(ValidationError, match="smtp_server, email_address"):
+        EmailConfig(enabled=True, imap_enabled=False)
+
+
+@pytest.mark.parametrize("field", ["imap_server", "smtp_server", "email_address"])
+def test_email_config_rejects_blank_enabled_settings(field):
+    with pytest.raises(ValidationError, match=field):
+        _email_config(**{field: "  "})
+
+
+@pytest.fixture
+def smtp_servers(monkeypatch):
     monkeypatch.setenv("EMAIL_PASSWORD", "secret")
     monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
+    monkeypatch.setattr(FakeSMTP, "instances", [])
+    return FakeSMTP.instances
 
-    config = _email_config(smtp_username="resend")
-    manager = EmailManager(config)
 
-    sent = manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
+@pytest.fixture
+def render_email(smtp_servers):
+    """Capture both MIME parts after real summary formatting and delivery to fake SMTP."""
+    def render(summary, *, language="en", **settings):
+        manager = EmailManager(_email_config(**settings))
+        assert manager.send_daily_summary(summary, "Daily", ["user@example.com"], language=language) == 1
+        message, = smtp_servers[-1].messages
+        plain, html = message.get_payload()
+        return plain.get_payload(decode=True).decode(), html.get_payload(decode=True).decode()
 
-    smtp = FakeSMTP.instances[0]
-    assert sent == 1
-    assert smtp.login_calls == [("resend", "secret")]
+    return render
+
+
+@pytest.mark.parametrize("username, expected", [("resend", "resend"), (None, "noreply@example.com")])
+def test_daily_summary_smtp_login(smtp_servers, username, expected):
+    manager = EmailManager(_email_config(smtp_username=username))
+    assert manager.send_daily_summary("# Hello", "Daily", ["user@example.com"]) == 1
+    smtp, = smtp_servers
+    assert smtp.login_calls == [(expected, "secret")]
     assert len(smtp.messages) == 1
     assert isinstance(smtp.messages[0], MIMEMultipart)
     assert smtp.messages[0]["From"] == "Horizon Daily <noreply@example.com>"
@@ -110,19 +149,6 @@ def test_daily_summary_reports_zero_on_connection_failure_or_no_subscribers(monk
     connect.assert_not_called()
     assert manager.send_daily_summary("# Hello", "Daily", ["user@example.com"]) == 0
     connect.assert_called_once()
-
-
-def test_send_daily_summary_falls_back_to_email_address_for_smtp_login(monkeypatch):
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
-
-    config = _email_config()
-    manager = EmailManager(config)
-
-    manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
-
-    assert FakeSMTP.instances[0].login_calls == [("noreply@example.com", "secret")]
 
 
 def test_open_smtp_uses_starttls_outside_implicit_tls_port(monkeypatch):
@@ -154,21 +180,12 @@ def test_open_smtp_closes_connection_when_starttls_fails(monkeypatch):
 
 
 @pytest.mark.parametrize("language,rtl", [
+    ("pa-Arab", True), ("pa-Guru", False),
     ("ar", True), ("ar-SA", True), ("fa", True), ("he", True), ("ur", True), ("en", False), ("zh", False),
 ])
-def test_send_daily_summary_lays_out_right_to_left_languages(monkeypatch, language, rtl):
-    from bs4 import BeautifulSoup
-
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
-
-    EmailManager(_email_config()).send_daily_summary(
-        "# عنوان\n\nنص", "Daily", ["user@example.com"], language=language
-    )
-
-    part = FakeSMTP.instances[0].messages[0].get_payload()[1]
-    soup = BeautifulSoup(part.get_payload(decode=True).decode(), "html.parser")
+def test_send_daily_summary_lays_out_right_to_left_languages(render_email, language, rtl):
+    _, html = render_email("# عنوان\n\nنص", language=language)
+    soup = BeautifulSoup(html, "html.parser")
     wrapper = soup.select_one('div[dir="rtl"]')
     assert (wrapper is not None) is rtl
     if rtl:
@@ -179,34 +196,16 @@ def test_send_daily_summary_lays_out_right_to_left_languages(monkeypatch, langua
 
 
 @pytest.mark.parametrize("imap_enabled", [True, False])
-def test_footer_explains_unsubscribing_only_when_horizon_reads_mail(monkeypatch, imap_enabled):
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
-
-    config = _email_config(imap_enabled=imap_enabled, unsubscribe_keyword="LEAVE")
-    EmailManager(config).send_daily_summary("# Daily", "Digest", ["reader@example.com"])
-
-    body = FakeSMTP.instances[0].messages[0].get_payload()[1].get_payload(decode=True).decode()
+def test_footer_explains_unsubscribing_only_when_horizon_reads_mail(render_email, imap_enabled):
+    _, body = render_email("# Daily", imap_enabled=imap_enabled, unsubscribe_keyword="LEAVE")
     # A reply has the subject "Re: ...", which Horizon does not treat as a request.
     instruction = 'send a new email to noreply@example.com with the subject "LEAVE"'
     assert (instruction in body) is imap_enabled
     assert ("unsubscribe" in body) is imap_enabled
 
 
-def test_send_daily_summary_escapes_raw_html(monkeypatch):
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
-
-    manager = EmailManager(_email_config())
-
-    manager.send_daily_summary(
-        "# Hello\n\n<img src=x onerror=alert(1)>", "Daily", ["user@example.com"]
-    )
-
-    html_part = FakeSMTP.instances[0].messages[0].get_payload()[1]
-    html_body = html_part.get_payload(decode=True).decode()
+def test_send_daily_summary_escapes_raw_html(render_email):
+    _, html_body = render_email("# Hello\n\n<img src=x onerror=alert(1)>")
     assert "<h1>Hello</h1>" in html_body
     assert "<img src=x" not in html_body
     assert "&lt;img src=x" in html_body
@@ -218,21 +217,14 @@ def test_send_daily_summary_escapes_raw_html(monkeypatch):
     "`unmatched <img src=x onerror=alert(1)>",
 ])
 @pytest.mark.parametrize("as_code", [False, True])
-def test_send_daily_summary_keeps_backticks_and_html_literal(monkeypatch, payload, as_code):
-    from bs4 import BeautifulSoup
+def test_send_daily_summary_keeps_backticks_and_html_literal(render_email, payload, as_code):
     from src.ai.summarizer import _escape_markdown
 
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
     summary = _escape_markdown(payload)
     if as_code:
         summary = f"``` {summary} ```"
 
-    EmailManager(_email_config()).send_daily_summary(summary, "Daily", ["user@example.com"])
-
-    message = FakeSMTP.instances[0].messages[0]
-    html_body = message.get_payload()[1].get_payload(decode=True).decode()
+    _, html_body = render_email(summary)
     soup = BeautifulSoup(html_body, "html.parser")
     assert soup.find(["img", "script"]) is None
     assert payload in soup.get_text()
@@ -242,12 +234,8 @@ def test_send_daily_summary_keeps_backticks_and_html_literal(monkeypatch, payloa
         assert soup.code is None
 
 
-def test_send_daily_summary_does_not_double_escape_summary_text(monkeypatch):
+def test_send_daily_summary_does_not_double_escape_summary_text(render_email):
     from src.ai.summarizer import _escape_markdown
-
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
 
     title = _escape_markdown("Anthropic's \"memory\" post: R&D <script>x</script>")
     tag = _escape_markdown("AI R&D")
@@ -256,13 +244,8 @@ def test_send_daily_summary_does_not_double_escape_summary_text(monkeypatch):
         f"{_escape_markdown('> not a quote')}\n\n**Tags**: `#{tag}`"
     )
 
-    manager = EmailManager(_email_config())
-    manager.send_daily_summary(summary, "Daily", ["user@example.com"])
-
-    text_part, html_part = FakeSMTP.instances[0].messages[0].get_payload()
-    text_body = text_part.get_payload(decode=True).decode()
+    text_body, html_body = render_email(summary)
     assert "Anthropic's \"memory\" post: R&amp;D" in text_body
-    html_body = html_part.get_payload(decode=True).decode()
     assert "&amp;#x27;" not in html_body
     assert "&amp;quot;" not in html_body
     assert "&amp;amp;" not in html_body
@@ -274,12 +257,7 @@ def test_send_daily_summary_does_not_double_escape_summary_text(monkeypatch):
     assert "<code>#AI R&amp;D</code>" in html_body
 
 
-def test_send_daily_summary_cleans_app_generated_markdown_html(monkeypatch):
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
-
-    manager = EmailManager(_email_config())
+def test_send_daily_summary_cleans_app_generated_markdown_html(render_email):
     summary = """# Daily
 
 <a id="item-1"></a>
@@ -293,11 +271,7 @@ def test_send_daily_summary_cleans_app_generated_markdown_html(monkeypatch):
 </details>
 """
 
-    manager.send_daily_summary(summary, "Daily", ["user@example.com"])
-
-    message = FakeSMTP.instances[0].messages[0]
-    text_body = message.get_payload()[0].get_payload(decode=True).decode()
-    html_body = message.get_payload()[1].get_payload(decode=True).decode()
+    text_body, html_body = render_email(summary)
 
     assert '<a id="item-1"></a>' not in text_body
     assert "<details>" not in text_body
@@ -313,12 +287,7 @@ def test_send_daily_summary_cleans_app_generated_markdown_html(monkeypatch):
     assert '<a href="https://example.com/b">Example B</a>' in html_body
 
 
-def test_send_daily_summary_does_not_link_unsafe_details_href(monkeypatch):
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
-
-    manager = EmailManager(_email_config())
+def test_send_daily_summary_does_not_link_unsafe_details_href(render_email):
     summary = """# Daily
 
 <details><summary>References</summary>
@@ -328,16 +297,34 @@ def test_send_daily_summary_does_not_link_unsafe_details_href(monkeypatch):
 </details>
 """
 
-    manager.send_daily_summary(summary, "Daily", ["user@example.com"])
-
-    message = FakeSMTP.instances[0].messages[0]
-    text_body = message.get_payload()[0].get_payload(decode=True).decode()
-    html_body = message.get_payload()[1].get_payload(decode=True).decode()
+    text_body, html_body = render_email(summary)
 
     assert 'href="javascript:alert(1)"' not in html_body
     assert "[click](javascript:alert(1))" not in text_body
     assert "- click \\[me\\]\\(https://evil.example\\)" in text_body
     assert "click [me](https://evil.example)" in html_body
+
+
+def test_send_daily_summary_shows_angle_brackets_in_reference_titles(render_email):
+    summary = """# Daily
+
+<details><summary>References</summary>
+<ul>
+<li><a href="https://example.com/a">Using Vec&lt;T&gt; and &lt;script&gt;</a></li>
+<li>Path C:\\&lt;dir&gt; &amp; the &amp;lt; entity</li>
+</ul>
+</details>
+
+`a\\<b`
+"""
+
+    plain, html_body = render_email(summary)
+    assert "&amp;" not in plain
+    link = BeautifulSoup(html_body, "html.parser").find("a", href="https://example.com/a")
+    assert link.get_text() == "Using Vec<T> and <script>"
+    assert "Path C:\\<dir> & the &lt; entity" in BeautifulSoup(html_body, "html.parser").get_text()
+    assert "<script" not in html_body
+    assert r"<code>a\&lt;b</code>" in html_body
 
 
 def test_check_subscriptions_skips_imap_when_disabled(monkeypatch):
@@ -394,6 +381,7 @@ def test_check_subscriptions_handles_unsubscribe_before_fetch_marks_seen(
     manager.check_subscriptions(storage)
 
     assert mail.fetch.call_count == len(subjects)
+    mail.close.assert_not_called()
     storage.remove_subscriber.assert_called_once_with("leaving@example.com")
     if include_subscription:
         storage.add_subscriber.assert_called_once_with("joining@example.com")
@@ -538,52 +526,35 @@ def test_check_subscriptions_searches_non_ascii_keywords_as_utf8(
     assert searched == [subscribe_keyword, unsubscribe_keyword]
 
 
-def test_check_subscriptions_logs_out_when_search_fails(monkeypatch):
-    class FailingSearchIMAP:
-        instances = []
-
-        def __init__(self, server, port):
-            self.closed = False
-            self.logged_out = False
-            self.__class__.instances.append(self)
-
-        def login(self, username, password):
-            pass
-
-        def select(self, mailbox):
-            return "OK", [b"1"]
-
-        def search(self, charset, criteria):
-            raise RuntimeError("search failed")
-
-        def close(self):
-            self.closed = True
-
-        def logout(self):
-            self.logged_out = True
-
-    monkeypatch.setattr("src.services.email.imaplib.IMAP4_SSL", FailingSearchIMAP)
+@pytest.mark.parametrize("search_fails", [False, True], ids=["no-matches", "search-error"])
+def test_check_subscriptions_logs_out_without_expunging(
+    monkeypatch: pytest.MonkeyPatch, search_fails: bool
+) -> None:
     monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    mail = Mock(spec=imaplib.IMAP4_SSL)
+    mail.select.return_value = ("OK", [b"1"])
+    if search_fails:
+        mail.search.side_effect = imaplib.IMAP4.error("search failed")
+    else:
+        mail.search.return_value = ("OK", [b""])
+    monkeypatch.setattr("src.services.email.imaplib.IMAP4_SSL", Mock(return_value=mail))
 
-    manager = EmailManager(_email_config(imap_enabled=True))
-    manager.check_subscriptions(storage_manager=object())
+    EmailManager(_email_config()).check_subscriptions(Mock(spec=StorageManager))
 
-    # The search exception must not leave the authenticated connection open.
-    assert FailingSearchIMAP.instances[0].closed is True
-    assert FailingSearchIMAP.instances[0].logged_out is True
+    mail.search.assert_called()
+    mail.close.assert_not_called()
+    mail.expunge.assert_not_called()
+    mail.logout.assert_called_once_with()
 
 
 @pytest.mark.parametrize("sender_name", ["Horizon Daily", "地平线日报", "Horizon, Inc."])
-def test_from_header_keeps_sender_name_and_address_apart(monkeypatch, sender_name):
-    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
-    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
-    FakeSMTP.instances = []
+def test_from_header_keeps_sender_name_and_address_apart(smtp_servers, sender_name):
     manager = EmailManager(_email_config(sender_name=sender_name))
 
     manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
     manager._send_reply("user@example.com", "Subscribed", "Done")
 
-    messages = [message for smtp in FakeSMTP.instances for message in smtp.messages]
+    messages = [message for smtp in smtp_servers for message in smtp.messages]
     assert len(messages) == 2
     for message in messages:
         sent = message_from_bytes(message.as_bytes(), policy=default)

@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from src.models import RSSSourceConfig
+from src.scrapers.feed import parse_feed_date
 from src.scrapers.rss import RSSScraper
 
 _FEED = """<?xml version="1.0" encoding="UTF-8" ?>
@@ -53,6 +54,30 @@ def test_rss_ids_are_deterministic() -> None:
     assert first == second
     assert first == "rss:example.com_feed.xml:5e2d5d1e58e94d76"
     assert first_item.profile == "rss-profile"
+
+
+@pytest.mark.parametrize("guid", ["", "   "], ids=["empty", "whitespace"])
+def test_blank_guids_use_article_links_for_ids(guid) -> None:
+    def item(link):
+        return f"""<item><title>Daily update</title><link>{link}</link>
+            <guid isPermaLink="false">{guid}</guid>
+            <pubDate>Fri, 24 Apr 2026 12:00:00 GMT</pubDate></item>"""
+
+    links = ["https://example.com/a", "https://example.com/b"]
+    entries = "".join(item(link) for link in links)
+    feed = f'<rss version="2.0"><channel><title>Test</title>{entries}</channel></rss>'
+    source = RSSSourceConfig(name="Test", url="https://example.com/feed.xml")
+
+    async def fetch(body):
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await RSSScraper([source], client).fetch(_SINCE)
+
+    result = asyncio.run(fetch(feed))
+    without_guid = asyncio.run(fetch(feed.replace(f'<guid isPermaLink="false">{guid}</guid>', "")))
+    assert [str(i.url) for i in result.items] == links
+    assert len({i.id for i in result.items}) == 2
+    assert [i.id for i in result.items] == [i.id for i in without_guid.items]
 
 
 def test_timezone_less_pubdate_is_treated_as_utc() -> None:
@@ -216,14 +241,13 @@ def test_date_processing_error_is_isolated(monkeypatch) -> None:
     client = _make_feed_client(_THREE_ENTRIES)
     source = RSSSourceConfig(name="Test", url="https://example.com/feed.xml")
     scraper = RSSScraper([source], client)
-    parse_date = scraper._parse_date
 
     def parse(entry):
         if entry.title == "Item 2":
             raise TypeError("Unexpected date object")
-        return parse_date(entry)
+        return parse_feed_date(entry)
 
-    monkeypatch.setattr(scraper, "_parse_date", parse)
+    monkeypatch.setattr("src.scrapers.rss.parse_feed_date", parse)
     result = asyncio.run(scraper.fetch(_SINCE))
 
     assert [item.title for item in result.items] == ["Item 1", "Item 3"]
@@ -645,6 +669,17 @@ def test_feeds_differing_only_by_query_keep_distinct_ids() -> None:
     assert ids[0] != ids[1]
     assert all(item_id.startswith("rss:example.com_search_q") for item_id in ids)
     assert all("id=" not in item_id for item_id in ids)
+
+
+def test_linkless_rss_id_preserves_raw_date_offset(monkeypatch):
+    # Without a parsed timestamp, the historical ID includes the original offset.
+    feed = feedparser.parse(_FEED)
+    feed.entries = [{"title": "Item 1", "published": "Fri, 24 Apr 2026 12:00:00 +0530"}]
+    monkeypatch.setattr(feedparser, "parse", lambda *args, **kwargs: feed)
+    source = RSSSourceConfig(name="Test", url="https://example.com/feed.xml")
+    item, = asyncio.run(RSSScraper([source], _make_feed_client(_FEED)).fetch(_SINCE)).items
+    assert item.published_at.isoformat() == "2026-04-24T12:00:00+05:30"
+    assert item.id == "rss:example.com_feed.xml:5bb383d0542d4d76"
 
 
 def test_linkless_entries_without_guid_stay_distinct_and_are_flagged() -> None:

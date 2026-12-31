@@ -191,6 +191,31 @@ def test_account_filters_and_limit(include):
     )
 
 
+def test_card_only_post_shortens_title_but_preserves_content():
+    headline = "Release notes. " + "x" * 90
+    payload = [status("card", "", card={"title": headline, "url": "https://example.com"})]
+    result = fetch(lambda _: httpx.Response(200, json=payload), hashtags=[HASHTAG])
+    item, = result.items
+    assert item.title == "Release notes."
+    assert headline in item.content
+
+
+def test_media_descriptions_keep_posts_without_text():
+    media = [{"description": "Chart: 3x faster"}, {"description": None}, {"description": "Table of results"}]
+    payload = [
+        status("images", "", media_attachments=media),
+        status("text", "Our results", media_attachments=media),
+        status("long", "", media_attachments=[{"description": "x" * 90}]),
+        status("no-description", "", media_attachments=[{"description": None}]),
+    ]
+    result = fetch(lambda _: httpx.Response(200, json=payload), hashtags=[HASHTAG])
+    assert [(item.title, item.content) for item in result.items] == [
+        ("Chart: 3x faster", "Chart: 3x faster\nTable of results"),
+        ("Our results", "Our results\n\nMedia description:\nChart: 3x faster\nTable of results"),
+        ("x" * 80, "x" * 90),
+    ]
+
+
 def test_html_cards_polls_spoiler_and_malformed_statuses():
     payload = [
         None,
@@ -300,9 +325,7 @@ def test_boost_uses_reblogged_status_when_own_content_is_empty():
 
 
 @pytest.mark.parametrize("header, delay", [("3", 3), ("Wed, 21 Oct 2015 07:28:00 GMT", 0), ("300", None)])
-def test_rate_limit_respects_budget(monkeypatch, header, delay):
-    sleep = AsyncMock()
-    monkeypatch.setattr("src.scrapers.mastodon.asyncio.sleep", sleep)
+def test_rate_limit_respects_budget(scraper_sleep, header, delay):
     responses = iter([
         httpx.Response(429, headers={"Retry-After": header}),
         lookup(),
@@ -310,11 +333,11 @@ def test_rate_limit_respects_budget(monkeypatch, header, delay):
     ])
     result = fetch(lambda _: next(responses), accounts=[ACCOUNT])
     if delay is None:
-        sleep.assert_not_awaited()
+        scraper_sleep.assert_not_awaited()
         assert result.status == "failure"
         assert "429" in result.failures["@alice@mastodon.social"]
     else:
-        sleep.assert_awaited_once_with(delay)
+        scraper_sleep.assert_awaited_once_with(delay)
         assert [item.title for item in result.items] == ["recovered"]
 
 
