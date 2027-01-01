@@ -489,6 +489,7 @@ class BlueskyUserConfig(BaseModel):
     min_likes: int = 0
     exclude_replies: bool = True
     exclude_reposts: bool = True
+    category: Optional[str] = None
     profile: ProfileRoute = None
 
     @field_validator("handle")
@@ -506,6 +507,7 @@ class BlueskyKeywordConfig(BaseModel):
     min_likes: int = 0
     lang: Optional[str] = None
     sort: Literal["latest", "top"] = "latest"
+    category: Optional[str] = None
     profile: ProfileRoute = None
 
 
@@ -764,6 +766,35 @@ class SourcesConfig(BaseModel):
     ossinsight: OSSInsightConfig = Field(default_factory=OSSInsightConfig)
     gdelt: Optional[GDELTConfig] = None
     google_news: Optional[GoogleNewsConfig] = None
+
+    def for_profile(self, profile: str, *, include_unrouted: bool = False) -> "SourcesConfig":
+        """Restrict collection targets, keeping candidate lists intact for classification."""
+        def matches(route: ProfileRoute) -> bool:
+            key = profile_route_key(route)
+            if isinstance(key, tuple):
+                return profile in key
+            return key == profile or (include_unrouted and key == "auto")
+
+        selected = self.model_copy(deep=True)
+        for definition in SOURCE_REGISTRY.values():
+            source = getattr(selected, definition.config_field)
+            if definition.config_is_list:
+                source[:] = [target for target in source if matches(target.profile)]
+            elif source is None or not source.enabled:
+                continue
+            elif not definition.item_fields or isinstance(source, TwitterConfig):
+                # Twitter users and keywords are strings, routed by the whole section.
+                source.enabled = matches(source.profile)
+            else:
+                # Bluesky allows individual targets to override the section's route.
+                default = getattr(source, "profile", None)
+                for field in definition.item_fields:
+                    targets = getattr(source, field)
+                    targets[:] = [
+                        target for target in targets
+                        if matches(target.profile if target.profile is not None else default)
+                    ]
+        return selected
 
     def enabled_target_counts(self) -> dict[str, int]:
         """Count configured targets, not empty source sections or fetched stories."""
