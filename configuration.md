@@ -31,6 +31,27 @@ mkdir -p /etc/horizon
 cp data/config.example.json /etc/horizon/config.json
 ```
 
+## Run one profile
+
+Use the profile ID from `profile.json`, not its translated heading:
+
+```bash
+uv run horizon -p tech-news
+uv run horizon --profile tech-news --include-unrouted --hours 48
+```
+
+Horizon skips unrelated sources **before fetching**. A source pinned to
+`tech-news` is included, as is one with `["tech-news", "tech-blog"]` as its
+candidate list. Candidate lists still use normal AI routing: an item routed
+to `tech-blog` is dropped before scoring. Sources with no profile or with
+`"profile": "auto"` are skipped unless you pass `--include-unrouted`, which
+can add collection and classification costs.
+
+This mode writes `horizon-<date>-<profile>-<language>.md` under
+`<data-dir>/summaries/`, alongside the full briefing. It skips GitHub Pages,
+subscription checks and notifications (including failure notifications).
+Run without `--profile` for the usual full briefing and configured delivery.
+
 ## Interactive Wizard
 
 `horizon-wizard` asks about your interests and generates `data/config.json` from matched presets and, optionally, AI recommendations:
@@ -73,6 +94,8 @@ and webhook message content are unchanged.
 At the end of `horizon`, `Publication` lists the languages saved locally. Check `Delivery` separately: `Webhook 2/3` means two of three messages succeeded. Email counts recipients accepted by the SMTP server, and WeChat counts complete digests, even when sent in chunks. `skipped` means a language was filtered out or the email list was empty.
 
 `Completed with warnings` keeps exit code 0. For example, a failed delivery or Pages copy does not invalidate the local digest. A fatal error, such as every active source failing, still exits with a nonzero code.
+
+If you press Ctrl+C, `horizon`, `horizon-webhook`, and `horizon-wechat` exit with status 130. This keeps a shell command such as `horizon && publish` from running the next step after an interruption.
 
 ## Processing Profiles
 
@@ -137,7 +160,8 @@ locale can opt in to sharing its labels with regional variants by setting
 `"inherit_regions": true` alongside `"direction"` in its JSON file. This defaults
 to false. Arabic, French and Russian opt in. Only a two-letter or three-digit
 region qualifies. For example, `fr-CA` inherits French labels, while `ar-Latn`
-and `zh-TW` fall back to English. This affects fixed labels only. AI-generated
+and `zh-TW` fall back to English. This affects fixed labels and the profile names
+used as section headings. AI-generated
 content still follows the requested language.
 
 Label and profile name lookups ignore case and treat `_` and `-` alike. For example,
@@ -720,6 +744,7 @@ Bluesky scraping uses the unauthenticated ATProto AppView HTTP API, so no app pa
 - `exclude_replies` / `exclude_reposts` — user-feed filters (defaults: `true`)
 - `lang` — optional language filter for keyword search
 - `sort` — keyword search order: `"latest"` (default) or `"top"`
+- `category` — optional tag for balanced digest grouping; set per user or query
 - `profile` — optional processing profile on the source, a user, or a query
 
 Results are limited to the current collection window. HTTP 429 responses wait for `Retry-After` (delta-seconds or HTTP-date) up to 60 seconds and retry once. If the server asks for a longer delay, Horizon skips that retry rather than sending it early. A failing handle or query is reported without aborting the rest of the Bluesky fetch.
@@ -773,7 +798,7 @@ Horizon uses the public Mastodon REST API without a login or app token. Some ins
 - `local` — when `true`, hashtag results are limited to the selected instance
 - `fetch_limit` — statuses requested per account or hashtag (default: `40`, API cap `40`)
 - `min_favourites` — skip statuses with fewer favourites than this threshold (default: `0`)
-- `exclude_replies` — skip replies (defaults: `true`; also sent to the account statuses API)
+- `exclude_replies` — skip replies, including boosted replies (defaults: `true`; also sent to the account statuses API)
 - `exclude_reblogs` — skip boosts on account feeds (default: `true`; also sent to the account statuses API)
 - `language` — optional case-insensitive match against `status.language`
 - `category` — optional tag for balanced digest grouping; set per account or hashtag
@@ -913,6 +938,8 @@ All source types support a `category` field: `sources.rss[].category`,
 `sources.github[].category`, `sources.hackernews.category`,
 `sources.reddit.subreddits[].category`, `sources.reddit.users[].category`,
 `sources.telegram.channels[].category`, `sources.twitter.category`,
+`sources.bluesky.users[].category`, `sources.bluesky.keywords[].category`,
+`sources.mastodon.accounts[].category`, `sources.mastodon.hashtags[].category`,
 `sources.openbb.watchlists[].category`,
 `sources.gdelt.category`, and `sources.google_news.category`.
 Sources without a category set enter the default group.
@@ -1018,6 +1045,8 @@ Email delivery is optional and disabled unless `email.enabled` is `true`. Horizo
 - `password_env`: Environment variable containing the email password or app password. Defaults to `EMAIL_PASSWORD`.
 - `sender_name`: Display name shown in sent emails.
 - `subscribe_keyword` / `unsubscribe_keyword`: Keywords Horizon looks for in incoming email subjects.
+
+If a mail server stops responding for 60 seconds, Horizon logs the error and continues the run without it.
 
 Resend SMTP example:
 
