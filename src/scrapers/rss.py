@@ -2,17 +2,17 @@
 
 import asyncio
 import hashlib
-import io
 import logging
 import re
 from datetime import datetime
 from typing import List, Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
+
 import httpx
-import feedparser
+from feedparser import FeedParserDict
 
 from .base import URL_IS_FALLBACK_KEY, BaseScraper, FetchResult
-from .feed import parse_feed_date, validate_feed
+from .feed import parse_feed, parse_feed_date, validate_feed
 from ..common.environment import getenv
 from .. import __version__
 from ..common.html import feed_field, feed_text
@@ -55,14 +55,18 @@ def _expand_feed_url(source: RSSSourceConfig) -> str:
 
 def _sanitize_feed_url(url: str) -> str:
     """Strip userinfo, query parameters, and fragments from a feed URL."""
-    parsed = urlsplit(url)
-    host = parsed.hostname or ""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return "<invalid-url>"
     if ":" in host:
         netloc = f"[{host}]"
     else:
         netloc = host
-    if parsed.port is not None:
-        netloc = f"{netloc}:{parsed.port}"
+    if port is not None:
+        netloc = f"{netloc}:{port}"
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
@@ -89,26 +93,28 @@ def _redact_feed_error(exc: Exception, raw_urls: List[str], safe_url: str) -> st
     return f"{type(exc).__name__}: {message}"
 
 
-def _link_entries(response: httpx.Response, base_url: str, entries: list) -> list:
+async def _link_feed(
+    response: httpx.Response, base_url: str, feed: FeedParserDict
+) -> FeedParserDict:
     """Resolve relative document bases without changing entry identity or content."""
     location = response.headers.get("content-location", "")
     if location:
         # With an absolute Content-Location, feedparser already resolved xml:base.
         if urlsplit(location).scheme:
-            return entries
+            return feed
     else:
         # Only strip padding for UTF-16/32 feeds.
         data = response.content
         if b"\x00" in data:
             data = data.replace(b"\x00", b"")
         if b"xml:base" not in data:
-            return entries
+            return feed
 
     # Supply the document URL before feedparser normalizes away leading ../ segments.
     headers = dict(response.headers)
     headers["content-location"] = urljoin(base_url, location)
-    resolved = feedparser.parse(io.BytesIO(response.content), response_headers=headers)
-    return resolved.entries if len(resolved.entries) == len(entries) else entries
+    resolved = await parse_feed(response.content, response_headers=headers)
+    return resolved if len(resolved.entries) == len(feed.entries) else feed
 
 
 class RSSScraper(BaseScraper):
@@ -219,15 +225,16 @@ class RSSScraper(BaseScraper):
             logger.warning("RSS host %s is still rate-limited; trying its other feeds once each", host)
         response.raise_for_status()
         limited_hosts.discard(host)
-        feed = feedparser.parse(io.BytesIO(response.content), response_headers=dict(response.headers))
+        feed = await parse_feed(response.content, response_headers=dict(response.headers))
         if not validate_feed(feed, allow_mislabeled=True):
             raise ValueError("Invalid RSS/Atom feed")
 
         feed_id = _feed_id(str(source.url), safe_feed_url)
         link_base = _sanitize_feed_url(str(response.url)) if response.history else safe_feed_url
-        link_entries = _link_entries(response, link_base, feed.entries)
-        homepage = _page_key(link_base, feed.feed.get("link") or "")
-        pairs = zip(feed.entries, link_entries, strict=True)
+        link_feed = await _link_feed(response, link_base, feed)
+        # Compare the homepage and entries from the same resolution pass.
+        homepage = _page_key(link_base, link_feed.feed.get("link") or "")
+        pairs = zip(feed.entries, link_feed.entries, strict=True)
         for ordinal, (entry, link_entry) in enumerate(pairs, start=1):
             try:
                 published_at = parse_feed_date(entry)

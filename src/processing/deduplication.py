@@ -14,9 +14,9 @@ from .filtering import score_of
 
 
 # arXiv uses YYMM.number for modern papers and archive/YYMMNNN for older ones.
-_ARXIV_PDF = re.compile(
-    r"/pdf/((?:[0-9]{4}\.[0-9]{4,5}|[a-z][a-z-]*/[0-9]{7})(?:v[1-9][0-9]*)?)(?:\.pdf)?"
-)
+_ARXIV_ID = r"(?:[0-9]{4}\.[0-9]{4,5}|[a-z][a-z-]*/[0-9]{7})(?:v[1-9][0-9]*)?"
+_ARXIV_PDF = re.compile(rf"/pdf/({_ARXIV_ID})(?:\.pdf)?")
+_ARXIV_HTML = re.compile(rf"/html/({_ARXIV_ID})")
 
 _TRACKING_QUERY_PARAMETERS = {
     "_ga",
@@ -33,6 +33,17 @@ _TRACKING_QUERY_PARAMETERS = {
     "vero_id",
 }
 
+# These names can select content elsewhere, so they are ignored only on the
+# publisher's domain and its subdomains.
+_PUBLISHER_TRACKING_PARAMETERS = {
+    "aljazeera.com": {"traffic_source"},
+    "bbc.co.uk": {"at_campaign", "at_medium"},
+    "bbc.com": {"at_campaign", "at_medium"},
+    "dw.com": {"maca"},
+    "heise.de": {"wt_mc"},
+    "nytimes.com": {"smid", "unlocked_article_code"},
+}
+
 
 def deduplication_url_key(url: str) -> tuple[str, str, str, str, int | None, str, str]:
     """Ignore fragments and tracking, preserving other query parts in order."""
@@ -44,14 +55,23 @@ def deduplication_url_key(url: str) -> tuple[str, str, str, str, int | None, str
         port = None
 
     path = parsed.path.rstrip("/") or "/"
-    if host == "arxiv.org" and port is None and (pdf := _ARXIV_PDF.fullmatch(path)):
-        # Preserve explicit versions: an unversioned link follows the latest revision.
-        path = f"/abs/{pdf[1]}"
+    if host == "arxiv.org" and port is None:
+        paper = _ARXIV_PDF.fullmatch(path) or _ARXIV_HTML.fullmatch(path)
+        if paper:
+            # Preserve explicit versions: an unversioned link follows the latest revision.
+            path = f"/abs/{paper[1]}"
 
+    ignored = _TRACKING_QUERY_PARAMETERS.union(
+        *(
+            names
+            for domain, names in _PUBLISHER_TRACKING_PARAMETERS.items()
+            if host == domain or host.endswith(f".{domain}")
+        )
+    )
     query_parts = []
     for part in parsed.query.split("&") if parsed.query else []:
         name = unquote_plus(part.partition("=")[0]).lower()
-        if name.startswith("utm_") or name in _TRACKING_QUERY_PARAMETERS:
+        if name.startswith("utm_") or name in ignored:
             continue
         query_parts.append(part)
 

@@ -1,22 +1,17 @@
 """AI-powered source recommendation for the setup wizard."""
 
 import asyncio
-from typing import List, Dict, Optional
+from typing import List, Dict
 
 from ..ai.client import create_ai_client
 from ..ai.utils import parse_json_response
 from ..models import AIConfig
 from .prompts import RECOMMEND_SYSTEM, RECOMMEND_USER
+from .sources import SETUP_SOURCE_TYPES, build_source_config
 
 
-_SUPPORTED_SOURCE_TYPES = {
-    "rss",
-    "reddit_subreddit",
-    "github_user",
-    "github_repo",
-    "github_trending",
-    "telegram",
-}
+# The wizard accepts user feeds from presets, but the AI prompt only asks for communities.
+_SUPPORTED_SOURCE_TYPES = SETUP_SOURCE_TYPES - {"reddit_user"}
 
 
 async def get_ai_recommendations(
@@ -72,9 +67,14 @@ async def get_ai_recommendations(
         source_type = src.get("type")
         if not isinstance(source_type, str) or source_type not in _SUPPORTED_SOURCE_TYPES:
             continue
-        if not isinstance(src.get("config"), dict):
+        config = src.get("config")
+        if not isinstance(config, dict):
             continue
         if not isinstance(src.get("description", ""), str):
+            continue
+        try:
+            build_source_config(source_type, config)
+        except ValueError:
             continue
         recommendations.append({**src, "origin": "ai"})
 

@@ -96,7 +96,7 @@ def _no_request(request):
     pytest.fail(f"Unexpected Apify request: {request.url.path}")
 
 
-@pytest.mark.parametrize("options", [{"enabled": False}, {"users": [], "keywords": []}])
+@pytest.mark.parametrize("options", [{"enabled": False}, {"users": []}, {"users": [" @ "]}])
 def test_inactive_sources_skip_apify(monkeypatch, options):
     monkeypatch.setenv("APIFY_TOKEN", "test_token")
     result = _fetch(_make_config(**options), _no_request)
@@ -225,12 +225,14 @@ def test_iso_date_fallback(fetch_dataset):
 
 def test_url_constructed_when_missing(fetch_dataset):
     tweet = _tweet("55", screen_name="testuser")
+    tweet["user"]["name"] = "Display Name"
     tweet.pop("url", None)
-    result = fetch_dataset([tweet]).items
+    item, = fetch_dataset([tweet]).items
 
-    assert len(result) == 1
-    assert "testuser" in str(result[0].url)
-    assert "55" in str(result[0].url)
+    assert item.author == "Display Name"
+    assert item.metadata["screen_name"] == "testuser"
+    assert "testuser" in str(item.url)
+    assert "55" in str(item.url)
 
 
 # ---------------------------------------------------------------------------
@@ -788,13 +790,22 @@ def test_playwright_does_not_attribute_nested_quoted_tweets_to_timeline_owner(mo
     assert items[0]["text"] == "Timeline owner comments on a quote"
 
 
-def test_post_link_uses_the_numeric_id():
-    item = TwitterScraper(_make_config(), None)._parse_item(
-        _reply_row("1996300676012376299", handle="alice"),
-        datetime.now(timezone.utc) - timedelta(days=1),
-    )
+@pytest.mark.parametrize("handle, extra, expected", [
+    ("alice", {}, "alice"),
+    ("@alice", {}, "alice"),
+    (" @alice ", {"permalink": "/status/42"}, "alice"),
+    ("@", {"username": " @backup "}, "backup"),
+    ("@", {}, "unknown"),
+])
+def test_scweet_handle_and_numeric_post_link(fetch_dataset, handle, extra, expected):
+    raw = _reply_row("42", handle=handle, text="Hello world")
+    raw["user"] = {"handle": handle}  # No display name: fall back to the handle.
+    item, = fetch_dataset([{**raw, **extra}]).items
 
-    assert str(item.url) == "https://twitter.com/alice/status/1996300676012376299"
+    assert item.metadata["screen_name"] == item.author == expected
+    assert item.title == f"@{expected}: Hello world"
+    assert str(item.url) == f"https://twitter.com/{expected}/status/42"
+    assert item.id == "twitter:tweet:42"
 
 
 def test_self_replies_use_account_handle_not_display_name():
@@ -803,8 +814,8 @@ def test_self_replies_use_account_handle_not_display_name():
     raw["user"]["name"] = "Andrej Karpathy"
     item = scraper._parse_item(raw, datetime.now(timezone.utc) - timedelta(days=1))
     comments = scraper._extract_reply_comments(item, [
-        _reply_row("self", handle="KARPATHY", text="Author follow-up", likes=100),
-        _reply_row("other", handle="alice", text="Independent discussion", likes=10),
+        _reply_row("self", handle=" @KARPATHY ", text="Author follow-up", likes=100),
+        _reply_row("other", handle=" @alice ", text="Independent discussion", likes=10),
     ], 3)
     assert item.author == "Andrej Karpathy"
     assert len(comments) == 1

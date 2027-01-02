@@ -19,6 +19,7 @@ from .ai.analyzer import ContentAnalyzer
 from .ai.enricher import ContentEnricher, EnrichmentBatchResult
 from .ai.tokens import reset_usage
 from .processing import ProfileRegistry, deduplication, filtering
+from .processing.content_filters import Exclusions
 from .processing.filtering import BalancedDigestResult
 from .processing.selection import DigestSelector, FilteringPipelineResult
 from .processing.tools import ToolRegistry
@@ -64,6 +65,11 @@ class HorizonOrchestrator:
         self.config = config
         self.profile = profile
         self.profiles = profiles
+        self.profile_filters = {
+            name: Exclusions(settings.filters)
+            for name, settings in config.processing.profile_settings.items()
+            if settings.filters is not None
+        }
         self.collector = SourceCollector(config, self.console, self.icons)
         self.selector = DigestSelector(config, self.console, self.icons, get_analyzer=lambda: self.analyzer)
         self.publisher = DigestPublisher(config, storage, self.profiles, self.console, self.icons, local_profile=profile)
@@ -80,6 +86,7 @@ class HorizonOrchestrator:
             concurrency=self.config.ai.analysis_concurrency,
             throttle_sec=self.config.ai.throttle_sec,
             only_profile=self.profile,
+            profile_filters=self.profile_filters,
         )
 
     async def run(self, force_hours: Optional[int] = None) -> None:
@@ -117,8 +124,8 @@ class HorizonOrchestrator:
                 return
 
             analyzed_items = await self.analyze_items(merged_items)
-            if self.profile:
-                summary.add("Routing", f"{len(merged_items) - len(analyzed_items):,} outside {self.profile}")
+            if len(merged_items) > len(analyzed_items):
+                summary.add("Routing", f"{len(merged_items) - len(analyzed_items):,} skipped before scoring")
             scored = sum(filtering.score_of(item) >= 0 for item in analyzed_items)
             summary.batch("Analysis", scored, len(analyzed_items))
 
@@ -163,14 +170,21 @@ class HorizonOrchestrator:
         return (await self.collector.fetch(since)).items
 
     async def collect_for_digest(self, since: datetime) -> tuple[FetchReport, list[ContentItem]]:
-        """Keep source diagnostics and pre-merge counts alongside the items to score."""
+        """Remove muted contributions before merging stories that share a URL."""
         report = await self.collector.fetch(since)
         total = report.total_fetched
         self.console.print(f"{self.icons['fetched']} Fetched {total} items from all sources\n")
-        merged = self.merge_cross_source_duplicates(report.items)
-        if len(merged) < total:
+        kept, reasons = Exclusions(self.config.collection.filters).apply(report.items, self.profile_filters)
+        if reasons:
+            breakdown = ", ".join(f"{reason}: {count}" for reason, count in reasons.items())
             self.console.print(
-                f"{self.icons['merge']} Merged {total - len(merged)} cross-source duplicates "
+                f"{self.icons['cleanup']} Filtered {reasons.total()} items before AI analysis ({breakdown})\n"
+            )
+        merged = self.merge_cross_source_duplicates(kept)
+        duplicate_count = len(kept) - len(merged)
+        if duplicate_count:
+            self.console.print(
+                f"{self.icons['merge']} Merged {duplicate_count} cross-source duplicates "
                 f"→ {len(merged)} unique items\n"
             )
         return report, merged
@@ -262,8 +276,8 @@ class HorizonOrchestrator:
         )
         if result.failed_count:
             self.console.print(
-                f"   Skipped {result.failed_count} items after enrichment "
-                f"failed: {', '.join(result.failed_ids)}",
+                f"   Enrichment failed in one or more languages for {result.failed_count} items: "
+                f"{', '.join(result.failed_ids)}",
                 style="yellow", markup=False,
             )
         self.console.print("")
